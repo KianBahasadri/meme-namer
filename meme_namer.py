@@ -1599,11 +1599,11 @@ def _utf8_truncate_words(text: str, max_bytes: int) -> str:
             if not out:
                 # Single very long token: slice cleanly on UTF-8 boundary
                 cut = w.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
-                return cut.strip(" .-_")
+                return cut.strip(" .,;-_")
             break
         out.append(w)
         used += sep + w_bytes
-    return " ".join(out).strip(" .-_")
+    return " ".join(out).strip(" .,;-_")
 
 
 def _filter_novel_words(text: str, seen_tokens: set[str]) -> str:
@@ -1710,7 +1710,7 @@ def build_searchable_filename(
     if tail_bits:
         _try_add(" ".join(tail_bits))
 
-    stem = " - ".join(segments).strip(" .-_")
+    stem = " - ".join(segments).strip(" .,;-_")
     if not stem:
         stem = "unnamed meme"
     stem = _utf8_truncate_words(stem, MAX_FILENAME_BYTES - ext_bytes - 12)
