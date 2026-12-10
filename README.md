@@ -21,6 +21,7 @@ Single-file Python CLI that uses **Antigravity (`agy`)** + `ffmpeg` to turn a ch
   - Stored at `~/.cache/meme-namer/cache.db` (respects `$XDG_CACHE_HOME`).
   - Stores full verbatim transcripts, OCR text, characters, settings, jokes, and undo history (`meme-namer search`, `meme-namer undo`).
   - Delete `~/.cache/meme-namer` at any time and re-run cleanly.
+- **Built-in resource throttling:** `--low-priority` (or `--throttle`) sets CPU `nice=19`, Linux `ionice=idle`, capped `--ffmpeg-threads`, and 2 workers so background runs don't bog down your machine — or dial in `-j/--workers`, `--nice`, `--ionice`, and `--ffmpeg-threads` individually.
 - **Non-recursive & gitignore-style exclusions:**
   - Top-level directory only by default (`--recursive` to descend).
   - Respects `.meme-namer-ignore` inside the target directory (survives cache deletion).
@@ -49,16 +50,17 @@ meme-namer status ~/memes
 meme-namer run ~/memes --encoder cpu --dry-run
 
 # Run full pipeline (dedupe -> transcode -> analyze & rename -> interactive review)
-meme-namer run ~/memes --encoder cpu
-meme-namer run ~/memes --encoder nvenc
+meme-namer run ~/memes --encoder cpu --low-priority    # quiet background mode (nice=19, ionice=idle, capped threads)
+meme-namer run ~/memes --encoder cpu -j 4              # full speed on CPU
+meme-namer run ~/memes --encoder nvenc                 # NVIDIA GPU
 
 # Run individual stages
 meme-namer dedupe ~/memes                              # dry-run duplicate report
 meme-namer dedupe ~/memes --apply                      # delete lossier duplicates
 meme-namer dedupe ~/memes --apply --quarantine         # move losers to _duplicates/
-meme-namer transcode ~/memes --encoder cpu             # normalize codecs on CPU (smallest files)
+meme-namer transcode ~/memes --encoder cpu --low-priority  # background CPU transcode
+meme-namer transcode ~/memes --encoder cpu --crf 26 -j 2 --ffmpeg-threads 4 --nice 19 --ionice idle
 meme-namer transcode ~/memes --encoder nvenc           # normalize codecs on NVIDIA GPU (faster)
-meme-namer transcode ~/memes --encoder cpu --crf 26 --max-height 1080  # tighter compression / cap height
 meme-namer rename ~/memes -j 6 --limit 100 # analyze & rename 100 files with 6 workers
 meme-namer review ~/memes                  # approve/edit/pin pending human-named files
 

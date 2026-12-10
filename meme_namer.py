@@ -85,6 +85,50 @@ _RE_ILLEGAL_CHARS = re.compile(r'[/\\:*?"<>|\x00-\x1f\x7f]')
 _RE_WHITESPACE = re.compile(r"\s+")
 
 _STOP_EVENT = threading.Event()
+_FFMPEG_THREADS: int | None = None
+
+
+def apply_process_throttling(
+    nice_level: int | None,
+    ionice_mode: str | None,
+    ffmpeg_threads: int | None,
+    workers: int,
+) -> None:
+    """Apply CPU nice, I/O priority, and ffmpeg thread cap (inherited by all child processes)."""
+    global _FFMPEG_THREADS
+    _FFMPEG_THREADS = ffmpeg_threads
+
+    applied: list[str] = []
+    if nice_level is not None:
+        target_nice = max(0, min(19, nice_level))
+        try:
+            cur = os.nice(0)
+            if target_nice > cur:
+                os.nice(target_nice - cur)
+            applied.append(f"nice={os.nice(0)}")
+        except OSError as exc:
+            print(f"[!] Could not set nice={target_nice}: {exc}", file=sys.stderr)
+
+    if ionice_mode and ionice_mode != "none":
+        if shutil.which("ionice"):
+            cmd = ["ionice", "-p", str(os.getpid())]
+            if ionice_mode == "idle":
+                cmd += ["-c", "3"]
+            elif ionice_mode == "best-effort":
+                cmd += ["-c", "2", "-n", "7"]
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            if r.returncode == 0:
+                applied.append(f"ionice={ionice_mode}")
+            else:
+                print(f"[!] Could not set ionice={ionice_mode}: {r.stderr.strip()}", file=sys.stderr)
+        else:
+            print(f"[!] ionice not found on PATH; skipping --ionice {ionice_mode}", file=sys.stderr)
+
+    if ffmpeg_threads is not None:
+        applied.append(f"ffmpeg_threads={ffmpeg_threads}")
+    if applied:
+        applied.append(f"workers={workers}")
+        print(f"[throttle] {', '.join(applied)}")
 
 
 def _install_signal_handlers() -> None:
@@ -1208,6 +1252,7 @@ class TranscodeOptions:
     use_maxrate: bool = True
     max_height: int | None = None
     convert_webp: bool = True
+    ffmpeg_threads: int | None = None
 
 
 def verify_encoder(encoder: str) -> None:
@@ -1303,6 +1348,9 @@ def _build_video_cmd(
     cmd = ["ffmpeg", "-y", "-v", "error"] + pre_input + ["-i", str(path), "-map", "0:v:0"]
     if include_audio:
         cmd += ["-map", "0:a:0?"]
+    threads = opts.ffmpeg_threads if opts.ffmpeg_threads is not None else _FFMPEG_THREADS
+    if threads is not None and threads > 0:
+        cmd += ["-threads", str(threads)]
     cmd += ["-vf", ",".join(filters)] + vargs
     if include_audio:
         cmd += _build_audio_encoder_args(probe)
@@ -1341,8 +1389,10 @@ def _execute_transcode(
         elif mode == "anim_webp_mp4":
             cmd = _build_video_cmd(path, tmp_out, probe, opts, include_audio=False)
         elif mode == "audio_mp3":
+            t_args = ["-threads", str(opts.ffmpeg_threads or _FFMPEG_THREADS)] if (opts.ffmpeg_threads or _FFMPEG_THREADS) else []
             cmd = [
                 "ffmpeg", "-y", "-v", "error", "-i", str(path),
+                *t_args,
                 "-vn", "-c:a", "libmp3lame", "-q:a", "3",
                 str(tmp_out),
             ]
@@ -1486,9 +1536,13 @@ def run_transcode(
                 errors += 1
                 print(f"  [!] Failed {p.name}: {exc}", file=sys.stderr)
 
-    # Cap NVENC concurrent sessions to 3 (consumer GeForce session limit friendly)
-    max_enc_workers = min(workers, 3) if opts.encoder != "cpu" else min(workers, 4)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_enc_workers)) as ex:
+    # Cap NVENC concurrent sessions to 3 (consumer GeForce session limit friendly); respect user -j on CPU
+    if opts.encoder == "nvenc" and workers > 3:
+        print(f"[transcode] Capping NVENC concurrent sessions from {workers} to 3 (consumer GPU session limit).")
+        max_enc_workers = 3
+    else:
+        max_enc_workers = max(1, workers)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max_enc_workers) as ex:
         list(ex.map(_run_one, todo))
 
     delta_pct = ((bytes_after - bytes_before) / max(bytes_before, 1)) * 100.0 if bytes_before else 0.0
@@ -1581,10 +1635,12 @@ def _make_agy_preview(path: Path) -> Path | None:
 
     if mclass == "video":
         out = tmp_dir / f"preview_{tag}.mp4"
+        t_args = ["-threads", str(_FFMPEG_THREADS)] if _FFMPEG_THREADS else []
         cmd = [
             "ffmpeg", "-y", "-v", "error",
             "-i", str(path),
             "-t", "120",
+            *t_args,
             "-vf", "scale='min(480,iw)':-2,fps=2",
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "30", "-preset", "veryfast",
             "-c:a", "aac", "-b:a", "64k", "-ac", "1", "-ar", "22050",
@@ -2255,6 +2311,38 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("dir", nargs="?", type=Path, default=Path("."), help="Target meme directory (default: current dir)")
         p.add_argument("--recursive", action="store_true", help="Recurse into subdirectories (default: top-level only)")
 
+    def _add_throttle_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "-j", "--workers",
+            type=int,
+            default=None,
+            help=f"Parallel workers (default: {DEFAULT_WORKERS}, or 2 with --low-priority)",
+        )
+        p.add_argument(
+            "--low-priority", "--throttle",
+            dest="low_priority",
+            action="store_true",
+            help="Throttle CPU/disk usage for background runs (nice=19, ionice=idle, capped ffmpeg threads, 2 workers unless -j is set)",
+        )
+        p.add_argument(
+            "--nice",
+            type=int,
+            default=None,
+            help="CPU scheduling niceness 0..19 (higher = lower priority; inherited by ffmpeg/agy)",
+        )
+        p.add_argument(
+            "--ionice",
+            choices=["none", "best-effort", "idle"],
+            default=None,
+            help="Disk I/O scheduling class on Linux (idle = only use disk when system is idle)",
+        )
+        p.add_argument(
+            "--ffmpeg-threads",
+            type=int,
+            default=None,
+            help="Max CPU threads per ffmpeg worker (prevents libx264 from saturating all cores)",
+        )
+
     def _add_transcode_flags(p: argparse.ArgumentParser, encoder_required: bool) -> None:
         p.add_argument(
             "--encoder",
@@ -2288,7 +2376,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_run)
     p_run.add_argument("--model", default=DEFAULT_MODEL, help=f"Antigravity model ID (default: {DEFAULT_MODEL})")
     p_run.add_argument("--effort", default=DEFAULT_EFFORT, choices=["none", "low", "medium", "high", "xhigh", "max"], help=f"Reasoning effort (default: {DEFAULT_EFFORT})")
-    p_run.add_argument("-j", "--workers", type=int, default=DEFAULT_WORKERS, help=f"Parallel workers (default: {DEFAULT_WORKERS})")
+    _add_throttle_flags(p_run)
     p_run.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help=f"Files per agy call for small media (default: {DEFAULT_BATCH_SIZE})")
     p_run.add_argument("--dry-run", action="store_true", help="Preview actions without modifying files")
     p_run.add_argument("--skip-dedupe", action="store_true", help="Skip duplicate/re-encode cleanup stage")
@@ -2304,7 +2392,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_ren)
     p_ren.add_argument("--model", default=DEFAULT_MODEL, help=f"Antigravity model ID (default: {DEFAULT_MODEL})")
     p_ren.add_argument("--effort", default=DEFAULT_EFFORT, choices=["none", "low", "medium", "high", "xhigh", "max"])
-    p_ren.add_argument("-j", "--workers", type=int, default=DEFAULT_WORKERS)
+    _add_throttle_flags(p_ren)
     p_ren.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     p_ren.add_argument("--dry-run", action="store_true")
     p_ren.add_argument("--no-review", action="store_true")
@@ -2314,14 +2402,14 @@ def build_parser() -> argparse.ArgumentParser:
     # transcode only
     p_tr = sub.add_parser("transcode", help="Normalize unpopular video/audio/image codecs for universal Signal/mobile playback")
     _add_common(p_tr)
-    p_tr.add_argument("-j", "--workers", type=int, default=DEFAULT_WORKERS)
+    _add_throttle_flags(p_tr)
     p_tr.add_argument("--dry-run", action="store_true")
     _add_transcode_flags(p_tr, encoder_required=True)
 
     # dedupe only
     p_dd = sub.add_parser("dedupe", help="Find exact & perceptual re-encode duplicates, keeping highest quality copy")
     _add_common(p_dd)
-    p_dd.add_argument("-j", "--workers", type=int, default=DEFAULT_WORKERS)
+    _add_throttle_flags(p_dd)
     p_dd.add_argument("--apply", action="store_true", help="Actually delete/quarantine duplicates (default: dry-run report)")
     p_dd.add_argument("--quarantine", action="store_true", help="Move losers to _duplicates/ instead of deleting")
 
@@ -2380,7 +2468,30 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Error: directory does not exist: {target_dir}", file=sys.stderr)
             return 1
 
+        if args.command == "run" and not args.skip_transcode and not args.encoder:
+            parser.error("--encoder is required unless --skip-transcode is set (choose from: cpu, nvenc, vaapi, qsv)")
+
         patterns = load_ignore_patterns(target_dir)
+
+        # Resolve throttling options for worker-bearing commands
+        workers = getattr(args, "workers", None)
+        low_prio = getattr(args, "low_priority", False)
+        nice_level = getattr(args, "nice", None)
+        ionice_mode = getattr(args, "ionice", None)
+        ffmpeg_threads = getattr(args, "ffmpeg_threads", None)
+        if args.command in {"run", "rename", "transcode", "dedupe"}:
+            if low_prio:
+                if nice_level is None:
+                    nice_level = 19
+                if ionice_mode is None:
+                    ionice_mode = "idle"
+                if ffmpeg_threads is None:
+                    ffmpeg_threads = max(1, (os.cpu_count() or 4) // 5)
+                if workers is None:
+                    workers = 2
+            elif workers is None:
+                workers = DEFAULT_WORKERS
+            apply_process_throttling(nice_level, ionice_mode, ffmpeg_threads, workers)
 
         if args.command == "status":
             run_status(target_dir, db, args.recursive, patterns)
@@ -2390,7 +2501,7 @@ def main(argv: list[str] | None = None) -> int:
             require_binaries("ffmpeg", "ffprobe")
             run_dedupe(
                 target_dir, db, args.recursive, patterns,
-                apply=args.apply, quarantine=args.quarantine, workers=args.workers,
+                apply=args.apply, quarantine=args.quarantine, workers=workers,
             )
             return 0
 
@@ -2402,10 +2513,11 @@ def main(argv: list[str] | None = None) -> int:
                 use_maxrate=not args.no_maxrate,
                 max_height=args.max_height,
                 convert_webp=not args.keep_webp,
+                ffmpeg_threads=ffmpeg_threads,
             )
             run_transcode(
                 target_dir, db, args.recursive, patterns,
-                dry_run=args.dry_run, convert_webp=not args.keep_webp, workers=args.workers,
+                dry_run=args.dry_run, convert_webp=not args.keep_webp, workers=workers,
                 opts=topts,
             )
             return 0
@@ -2419,7 +2531,7 @@ def main(argv: list[str] | None = None) -> int:
             _, pending, _ = run_rename(
                 target_dir, db, args.recursive, patterns,
                 model=args.model, effort=args.effort,
-                workers=args.workers, batch_size=args.batch_size,
+                workers=workers, batch_size=args.batch_size,
                 dry_run=args.dry_run, auto_approve_all=args.auto_approve_all,
                 limit=args.limit,
             )
@@ -2429,13 +2541,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "run":
-            if not args.skip_transcode and not args.encoder:
-                parser.error("--encoder is required unless --skip-transcode is set (choose from: cpu, nvenc, vaapi, qsv)")
             require_binaries("agy", "ffmpeg", "ffprobe")
             if not args.skip_dedupe and not _STOP_EVENT.is_set():
                 run_dedupe(
                     target_dir, db, args.recursive, patterns,
-                    apply=not args.dry_run, quarantine=args.quarantine, workers=args.workers,
+                    apply=not args.dry_run, quarantine=args.quarantine, workers=workers,
                 )
             if not args.skip_transcode and not _STOP_EVENT.is_set():
                 topts = TranscodeOptions(
@@ -2444,17 +2554,18 @@ def main(argv: list[str] | None = None) -> int:
                     use_maxrate=not args.no_maxrate,
                     max_height=args.max_height,
                     convert_webp=not args.keep_webp,
+                    ffmpeg_threads=ffmpeg_threads,
                 )
                 run_transcode(
                     target_dir, db, args.recursive, patterns,
-                    dry_run=args.dry_run, convert_webp=not args.keep_webp, workers=args.workers,
+                    dry_run=args.dry_run, convert_webp=not args.keep_webp, workers=workers,
                     opts=topts,
                 )
             if not _STOP_EVENT.is_set():
                 _, pending, _ = run_rename(
                     target_dir, db, args.recursive, patterns,
                     model=args.model, effort=args.effort,
-                    workers=args.workers, batch_size=args.batch_size,
+                    workers=workers, batch_size=args.batch_size,
                     dry_run=args.dry_run, auto_approve_all=args.auto_approve_all,
                     limit=args.limit,
                 )
