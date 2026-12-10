@@ -691,6 +691,7 @@ def ffprobe_media(path: Path) -> dict[str, Any]:
         "fps": round(fps, 2),
         "audio_codec": (astream.get("codec_name") or "").lower() if astream else "",
         "audio_bitrate": _int(astream.get("bit_rate")) if astream else 0,
+        "audio_channels": _int(astream.get("channels")) if astream else 0,
         "sample_rate": _int(astream.get("sample_rate")) if astream else 0,
         "animated": is_animated_image(path) if media_class(path) == "image" else False,
         "lossless_webp": is_lossless_webp(path) if path.suffix.lower() == ".webp" else False,
@@ -1185,8 +1186,139 @@ def plan_transcode(path: Path, probe: dict[str, Any], convert_webp: bool = True)
     return None
 
 
-def _execute_transcode(path: Path, mode: str, target_ext: str, probe: dict[str, Any]) -> Path:
+ENCODER_FFMPEG_MAP = {
+    "cpu": "libx264",
+    "nvenc": "h264_nvenc",
+    "vaapi": "h264_vaapi",
+    "qsv": "h264_qsv",
+}
+
+DEFAULT_ENCODER_QUALITY = {
+    "cpu": 25,
+    "nvenc": 30,
+    "vaapi": 28,
+    "qsv": 28,
+}
+
+
+@dataclass
+class TranscodeOptions:
+    encoder: str = "cpu"
+    quality: int | None = None
+    use_maxrate: bool = True
+    max_height: int | None = None
+    convert_webp: bool = True
+
+
+def verify_encoder(encoder: str) -> None:
+    ff_name = ENCODER_FFMPEG_MAP.get(encoder)
+    if not ff_name:
+        print(f"Error: unknown encoder {encoder!r}", file=sys.stderr)
+        sys.exit(1)
+    r = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-encoders"],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+    )
+    if r.returncode != 0 or ff_name not in r.stdout:
+        print(f"Error: ffmpeg does not have encoder '{ff_name}' available for --encoder {encoder}", file=sys.stderr)
+        sys.exit(1)
+
+
+def _compute_video_maxrate(probe: dict[str, Any]) -> int | None:
+    """Compute a source-aware H.264 maxrate cap (bps) to prevent runaway bloat on grainy AV1/VP9 clips."""
+    dur = probe.get("duration") or 0.0
+    size = probe.get("size") or 0
+    tot_br = probe.get("bitrate") or (int((size * 8) / dur) if dur > 0.2 and size > 0 else 0)
+    if tot_br <= 0:
+        return None
+    audio_br = probe.get("audio_bitrate") or (96_000 if probe.get("audio_codec") else 0)
+    src_video_br = max(tot_br - audio_br, int(tot_br * 0.72))
+    vc = probe.get("video_codec", "")
+    mult = 1.25 if vc in {"av1", "vp9", "hevc", "h265"} else 1.05
+    return max(350_000, min(6_000_000, int(src_video_br * mult)))
+
+
+def _build_audio_encoder_args(probe: dict[str, Any]) -> list[str]:
+    """Match source channel count (mono stays mono) and cap AAC bitrate cleanly."""
+    ch = probe.get("audio_channels") or 2
+    out_ch = 1 if ch == 1 else 2
+    src_ab = probe.get("audio_bitrate") or 0
+    if out_ch == 1:
+        ab = "64k"
+    elif src_ab > 110_000:
+        ab = "128k"
+    else:
+        ab = "96k"
+    return ["-c:a", "aac", "-b:a", ab, "-ac", str(out_ch), "-ar", "48000"]
+
+
+def _build_video_cmd(
+    path: Path,
+    tmp_out: Path,
+    probe: dict[str, Any],
+    opts: TranscodeOptions,
+    include_audio: bool,
+) -> list[str]:
+    q = opts.quality if opts.quality is not None else DEFAULT_ENCODER_QUALITY[opts.encoder]
+    filters: list[str] = []
+    if opts.max_height and (probe.get("height") or 0) > opts.max_height:
+        filters.append(f"scale=-2:'min({opts.max_height},ih)'")
+    filters.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")
+    if (probe.get("fps") or 0.0) > 120.0:
+        filters.append("fps=60")
+
+    vcap = _compute_video_maxrate(probe) if opts.use_maxrate else None
+    pre_input: list[str] = []
+
+    if opts.encoder == "cpu":
+        vargs = [
+            "-c:v", "libx264", "-profile:v", "high", "-level:v", "4.1",
+            "-pix_fmt", "yuv420p", "-crf", str(q), "-preset", "slow",
+        ]
+        if vcap:
+            vargs += ["-maxrate", str(vcap), "-bufsize", str(vcap * 2)]
+    elif opts.encoder == "nvenc":
+        vargs = [
+            "-c:v", "h264_nvenc", "-profile:v", "high", "-level:v", "4.1",
+            "-pix_fmt", "yuv420p", "-preset", "p7", "-tune", "hq",
+            "-rc", "vbr", "-cq", str(q), "-b:v", "0",
+            "-rc-lookahead", "32", "-bf", "3", "-spatial-aq", "1", "-temporal-aq", "1",
+        ]
+        if vcap:
+            vargs += ["-maxrate", str(vcap), "-bufsize", str(vcap * 2)]
+    elif opts.encoder == "vaapi":
+        pre_input = ["-vaapi_device", "/dev/dri/renderD128"]
+        filters.append("format=nv12,hwupload")
+        vargs = ["-c:v", "h264_vaapi", "-profile:v", "high", "-level", "4.1", "-rc_mode", "CQP", "-qp", str(q)]
+    elif opts.encoder == "qsv":
+        vargs = [
+            "-c:v", "h264_qsv", "-profile:v", "high", "-level:v", "4.1",
+            "-pix_fmt", "yuv420p", "-preset", "slower", "-global_quality", str(q),
+        ]
+        if vcap:
+            vargs += ["-maxrate", str(vcap), "-bufsize", str(vcap * 2)]
+    else:
+        raise ValueError(f"Unsupported encoder: {opts.encoder}")
+
+    cmd = ["ffmpeg", "-y", "-v", "error"] + pre_input + ["-i", str(path), "-map", "0:v:0"]
+    if include_audio:
+        cmd += ["-map", "0:a:0?"]
+    cmd += ["-vf", ",".join(filters)] + vargs
+    if include_audio:
+        cmd += _build_audio_encoder_args(probe)
+    cmd += ["-movflags", "+faststart", str(tmp_out)]
+    return cmd
+
+
+def _execute_transcode(
+    path: Path,
+    mode: str,
+    target_ext: str,
+    probe: dict[str, Any],
+    opts: TranscodeOptions | None = None,
+) -> Path:
     """Transcode path into a temp file, validate it, replace original, and return new Path."""
+    opts = opts or TranscodeOptions()
     tmp_out = path.parent / f".meme-namer-tmp-{os.getpid()}-{threading.get_ident()}{target_ext}"
     try:
         if mode == "video_remux":
@@ -1201,43 +1333,24 @@ def _execute_transcode(path: Path, mode: str, target_ext: str, probe: dict[str, 
                 "ffmpeg", "-y", "-v", "error", "-i", str(path),
                 "-map", "0:v:0", "-map", "0:a:0?",
                 "-c:v", "copy",
-                "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000",
+                *_build_audio_encoder_args(probe),
                 "-movflags", "+faststart",
                 str(tmp_out),
             ]
         elif mode == "video_full":
-            vf = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
-            if (probe.get("fps") or 0.0) > 120.0:
-                vf += ",fps=60"
-            cmd = [
-                "ffmpeg", "-y", "-v", "error", "-i", str(path),
-                "-map", "0:v:0", "-map", "0:a:0?",
-                "-vf", vf,
-                "-c:v", "libx264", "-profile:v", "high", "-level:v", "4.1",
-                "-pix_fmt", "yuv420p", "-crf", "22", "-preset", "medium",
-                "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000",
-                "-movflags", "+faststart",
-                str(tmp_out),
-            ]
+            cmd = _build_video_cmd(path, tmp_out, probe, opts, include_audio=True)
         elif mode == "anim_webp_mp4":
-            cmd = [
-                "ffmpeg", "-y", "-v", "error", "-i", str(path),
-                "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
-                "-c:v", "libx264", "-profile:v", "high", "-level:v", "4.1",
-                "-pix_fmt", "yuv420p", "-crf", "20", "-preset", "medium",
-                "-movflags", "+faststart",
-                str(tmp_out),
-            ]
+            cmd = _build_video_cmd(path, tmp_out, probe, opts, include_audio=False)
         elif mode == "audio_mp3":
             cmd = [
                 "ffmpeg", "-y", "-v", "error", "-i", str(path),
-                "-vn", "-c:a", "libmp3lame", "-q:a", "2",
+                "-vn", "-c:a", "libmp3lame", "-q:a", "3",
                 str(tmp_out),
             ]
         elif mode == "image_png":
-            cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-frames:v", "1", str(tmp_out)]
+            cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-frames:v", "1", "-compression_level", "9", str(tmp_out)]
         elif mode == "image_jpg":
-            cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-frames:v", "1", "-q:v", "2", str(tmp_out)]
+            cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-frames:v", "1", "-q:v", "4", str(tmp_out)]
         else:
             raise ValueError(f"Unknown transcode mode: {mode}")
 
@@ -1286,13 +1399,19 @@ def run_transcode(
     dry_run: bool,
     convert_webp: bool,
     workers: int,
+    opts: TranscodeOptions | None = None,
 ) -> int:
+    opts = opts or TranscodeOptions(convert_webp=convert_webp)
+    opts.convert_webp = convert_webp
+    verify_encoder(opts.encoder)
     files = discover_files(target_dir, recursive, patterns)
     if not files:
         print("No eligible media files found.")
         return 0
 
-    print(f"[transcode] Checking codecs across {len(files)} files...")
+    q_eff = opts.quality if opts.quality is not None else DEFAULT_ENCODER_QUALITY[opts.encoder]
+    cap_label = "capped" if opts.use_maxrate else "uncapped"
+    print(f"[transcode] Checking codecs across {len(files)} files (encoder={opts.encoder}, quality={q_eff}, {cap_label})...")
     todo: list[tuple[Path, str, str, dict[str, Any], str]] = []
     counts: collections.Counter[str] = collections.Counter()
 
@@ -1300,7 +1419,7 @@ def run_transcode(
         if _STOP_EVENT.is_set():
             return None
         sha, probe, _ = inspect_media(p, db, need_dhash=False)
-        plan = plan_transcode(p, probe, convert_webp=convert_webp)
+        plan = plan_transcode(p, probe, convert_webp=opts.convert_webp)
         if not plan:
             return None
         return (p, plan[0], plan[1], probe, sha)
@@ -1327,15 +1446,19 @@ def run_transcode(
 
     converted = 0
     errors = 0
+    bytes_before = 0
+    bytes_after = 0
     lock = threading.Lock()
 
     def _run_one(item: tuple[Path, str, str, dict[str, Any], str]) -> None:
-        nonlocal converted, errors
+        nonlocal converted, errors, bytes_before, bytes_after
         if _STOP_EVENT.is_set():
             return
         p, mode, ext, probe, old_sha = item
         try:
-            new_path = _execute_transcode(p, mode, ext, probe)
+            old_size = p.stat().st_size
+            new_path = _execute_transcode(p, mode, ext, probe, opts=opts)
+            new_size = new_path.stat().st_size
             new_sha = sha256_file(new_path)
             new_probe = ffprobe_media(new_path)
             db.put_media_cache(new_path, new_sha, new_probe, [])
@@ -1351,18 +1474,30 @@ def run_transcode(
                 rec["mtime"] = st.st_mtime
                 db.upsert_file(rec)
                 db.delete_file(old_sha)
+            pct = ((new_size - old_size) / max(old_size, 1)) * 100.0
             with lock:
                 converted += 1
-                print(f"  [{converted}/{len(todo)}] {mode}: {p.name} -> {new_path.name}")
+                bytes_before += old_size
+                bytes_after += new_size
+                print(
+                    f"  [{converted}/{len(todo)}] {mode}: {p.name} -> {new_path.name} "
+                    f"({old_size/1024:.0f}KB -> {new_size/1024:.0f}KB, {pct:+.1f}%)"
+                )
         except Exception as exc:
             with lock:
                 errors += 1
                 print(f"  [!] Failed {p.name}: {exc}", file=sys.stderr)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(workers, 4))) as ex:
+    # Cap NVENC concurrent sessions to 3 (consumer GeForce session limit friendly)
+    max_enc_workers = min(workers, 3) if opts.encoder != "cpu" else min(workers, 4)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_enc_workers)) as ex:
         list(ex.map(_run_one, todo))
 
-    print(f"[transcode] Done: {converted} normalized, {errors} failed.")
+    delta_pct = ((bytes_after - bytes_before) / max(bytes_before, 1)) * 100.0 if bytes_before else 0.0
+    print(
+        f"[transcode] Done: {converted} normalized, {errors} failed | "
+        f"size: {bytes_before/(1024*1024):.1f}MB -> {bytes_after/(1024*1024):.1f}MB ({delta_pct:+.1f}%)"
+    )
     return converted
 
 
@@ -2122,6 +2257,33 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("dir", nargs="?", type=Path, default=Path("."), help="Target meme directory (default: current dir)")
         p.add_argument("--recursive", action="store_true", help="Recurse into subdirectories (default: top-level only)")
 
+    def _add_transcode_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--encoder",
+            default="cpu",
+            choices=["cpu", "nvenc", "vaapi", "qsv"],
+            help="Hardware encoder for H.264 transcoding (manual choice, default: cpu)",
+        )
+        p.add_argument(
+            "--quality", "--crf",
+            dest="quality",
+            type=int,
+            default=None,
+            help="H.264 CRF/CQ quality (lower=higher quality/bigger; default: 25 for cpu, 30 for nvenc, 28 for vaapi/qsv)",
+        )
+        p.add_argument(
+            "--no-maxrate",
+            action="store_true",
+            help="Disable source-aware bitrate cap (cap prevents grainy AV1/VP9 videos from bloating)",
+        )
+        p.add_argument(
+            "--max-height",
+            type=int,
+            default=None,
+            help="Optional max video height in pixels when transcoding (e.g. 1080)",
+        )
+        p.add_argument("--keep-webp", action="store_true", help="Keep static .webp images instead of converting to .jpg/.png")
+
     # run (full pipeline)
     p_run = sub.add_parser("run", help="Run full pipeline: dedupe -> transcode unpopular codecs -> analyze & rename")
     _add_common(p_run)
@@ -2132,7 +2294,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--dry-run", action="store_true", help="Preview actions without modifying files")
     p_run.add_argument("--skip-dedupe", action="store_true", help="Skip duplicate/re-encode cleanup stage")
     p_run.add_argument("--skip-transcode", action="store_true", help="Skip codec normalization stage")
-    p_run.add_argument("--keep-webp", action="store_true", help="Keep static .webp images instead of converting to .jpg/.png")
+    _add_transcode_flags(p_run)
     p_run.add_argument("--quarantine", action="store_true", help="Move duplicate losers to _duplicates/ instead of deleting")
     p_run.add_argument("--no-review", action="store_true", help="Skip interactive approval prompt at the end of run")
     p_run.add_argument("--auto-approve-all", action="store_true", help="Auto-rename human-named files too without approval")
@@ -2155,7 +2317,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_tr)
     p_tr.add_argument("-j", "--workers", type=int, default=DEFAULT_WORKERS)
     p_tr.add_argument("--dry-run", action="store_true")
-    p_tr.add_argument("--keep-webp", action="store_true")
+    _add_transcode_flags(p_tr)
 
     # dedupe only
     p_dd = sub.add_parser("dedupe", help="Find exact & perceptual re-encode duplicates, keeping highest quality copy")
@@ -2235,9 +2397,17 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "transcode":
             require_binaries("ffmpeg", "ffprobe")
+            topts = TranscodeOptions(
+                encoder=args.encoder,
+                quality=args.quality,
+                use_maxrate=not args.no_maxrate,
+                max_height=args.max_height,
+                convert_webp=not args.keep_webp,
+            )
             run_transcode(
                 target_dir, db, args.recursive, patterns,
                 dry_run=args.dry_run, convert_webp=not args.keep_webp, workers=args.workers,
+                opts=topts,
             )
             return 0
 
@@ -2267,9 +2437,17 @@ def main(argv: list[str] | None = None) -> int:
                     apply=not args.dry_run, quarantine=args.quarantine, workers=args.workers,
                 )
             if not args.skip_transcode and not _STOP_EVENT.is_set():
+                topts = TranscodeOptions(
+                    encoder=args.encoder,
+                    quality=args.quality,
+                    use_maxrate=not args.no_maxrate,
+                    max_height=args.max_height,
+                    convert_webp=not args.keep_webp,
+                )
                 run_transcode(
                     target_dir, db, args.recursive, patterns,
                     dry_run=args.dry_run, convert_webp=not args.keep_webp, workers=args.workers,
+                    opts=topts,
                 )
             if not _STOP_EVENT.is_set():
                 _, pending, _ = run_rename(
