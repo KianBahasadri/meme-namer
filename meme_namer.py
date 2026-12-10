@@ -1203,7 +1203,7 @@ DEFAULT_ENCODER_QUALITY = {
 
 @dataclass
 class TranscodeOptions:
-    encoder: str = "cpu"
+    encoder: str
     quality: int | None = None
     use_maxrate: bool = True
     max_height: int | None = None
@@ -1315,10 +1315,9 @@ def _execute_transcode(
     mode: str,
     target_ext: str,
     probe: dict[str, Any],
-    opts: TranscodeOptions | None = None,
+    opts: TranscodeOptions,
 ) -> Path:
     """Transcode path into a temp file, validate it, replace original, and return new Path."""
-    opts = opts or TranscodeOptions()
     tmp_out = path.parent / f".meme-namer-tmp-{os.getpid()}-{threading.get_ident()}{target_ext}"
     try:
         if mode == "video_remux":
@@ -1399,9 +1398,8 @@ def run_transcode(
     dry_run: bool,
     convert_webp: bool,
     workers: int,
-    opts: TranscodeOptions | None = None,
+    opts: TranscodeOptions,
 ) -> int:
-    opts = opts or TranscodeOptions(convert_webp=convert_webp)
     opts.convert_webp = convert_webp
     verify_encoder(opts.encoder)
     files = discover_files(target_dir, recursive, patterns)
@@ -2257,12 +2255,13 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("dir", nargs="?", type=Path, default=Path("."), help="Target meme directory (default: current dir)")
         p.add_argument("--recursive", action="store_true", help="Recurse into subdirectories (default: top-level only)")
 
-    def _add_transcode_flags(p: argparse.ArgumentParser) -> None:
+    def _add_transcode_flags(p: argparse.ArgumentParser, encoder_required: bool) -> None:
         p.add_argument(
             "--encoder",
-            default="cpu",
+            default=None,
+            required=encoder_required,
             choices=["cpu", "nvenc", "vaapi", "qsv"],
-            help="Hardware encoder for H.264 transcoding (manual choice, default: cpu)",
+            help="Hardware encoder for H.264 transcoding (required; no default)",
         )
         p.add_argument(
             "--quality", "--crf",
@@ -2294,7 +2293,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--dry-run", action="store_true", help="Preview actions without modifying files")
     p_run.add_argument("--skip-dedupe", action="store_true", help="Skip duplicate/re-encode cleanup stage")
     p_run.add_argument("--skip-transcode", action="store_true", help="Skip codec normalization stage")
-    _add_transcode_flags(p_run)
+    _add_transcode_flags(p_run, encoder_required=False)
     p_run.add_argument("--quarantine", action="store_true", help="Move duplicate losers to _duplicates/ instead of deleting")
     p_run.add_argument("--no-review", action="store_true", help="Skip interactive approval prompt at the end of run")
     p_run.add_argument("--auto-approve-all", action="store_true", help="Auto-rename human-named files too without approval")
@@ -2317,7 +2316,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common(p_tr)
     p_tr.add_argument("-j", "--workers", type=int, default=DEFAULT_WORKERS)
     p_tr.add_argument("--dry-run", action="store_true")
-    _add_transcode_flags(p_tr)
+    _add_transcode_flags(p_tr, encoder_required=True)
 
     # dedupe only
     p_dd = sub.add_parser("dedupe", help="Find exact & perceptual re-encode duplicates, keeping highest quality copy")
@@ -2430,6 +2429,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "run":
+            if not args.skip_transcode and not args.encoder:
+                parser.error("--encoder is required unless --skip-transcode is set (choose from: cpu, nvenc, vaapi, qsv)")
             require_binaries("agy", "ffmpeg", "ffprobe")
             if not args.skip_dedupe and not _STOP_EVENT.is_set():
                 run_dedupe(

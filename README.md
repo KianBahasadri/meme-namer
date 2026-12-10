@@ -10,7 +10,7 @@ Single-file Python CLI that uses **Antigravity (`agy`)** + `ffmpeg` to turn a ch
   - Human-readable filenames are **queued for approval** (preserving useful words from your existing title) so you review them with `[y]es / [e]dit / [p]in / [k]eep / [s]kip / [A]pprove all`.
 - **Universal codec normalization** (Signal / iOS / Android friendly):
   - Converts VP9-in-MP4, AV1, HEVC, `.webm`, `.mkv`, `.mov`, 10-bit/4:4:4 video, and Opus/MP3 video audio → **H.264 (`yuv420p`, High@4.1) + AAC `.mp4` (`+faststart`)** (lossless remux when already H.264/AAC).
-  - **Manual hardware encoder selection:** `--encoder cpu` (default, `libx264 -preset slow -crf 25`, best compression) or `--encoder nvenc|vaapi|qsv` (e.g., `--encoder nvenc` for NVIDIA GPU acceleration with tuned VBR/CQ + lookahead).
+  - **Explicit hardware encoder selection (no default):** you must choose `--encoder cpu|nvenc|vaapi|qsv` (`cpu` uses `libx264 -preset slow -crf 25` for best compression; `nvenc` uses NVIDIA GPU VBR/CQ + lookahead for speed).
   - **Size & bloat protection:** Automatic source-aware `-maxrate` cap prevents grainy AV1/VP9 clips from ballooning in size, matches mono vs. stereo audio cleanly (`64k` mono / `96k` stereo AAC), and reports exact before → after file size deltas.
   - Converts `.opus`/`.ogg`/`.mpa`/`.wma` audio → **`.mp3`**.
   - Converts static `.webp`/`.avif`/`.heic` → **`.png`** (if lossless) or **`.jpg`** (`--keep-webp` to skip); animated `.webp` → **`.mp4`**.
@@ -46,18 +46,19 @@ ln -sf ~/meme-namer/meme_namer.py ~/.local/bin/meme-namer
 meme-namer status ~/memes
 
 # Preview full pipeline without touching files
-meme-namer run ~/memes --dry-run
+meme-namer run ~/memes --encoder cpu --dry-run
 
 # Run full pipeline (dedupe -> transcode -> analyze & rename -> interactive review)
-meme-namer run ~/memes
+meme-namer run ~/memes --encoder cpu
+meme-namer run ~/memes --encoder nvenc
 
 # Run individual stages
-meme-namer dedupe ~/memes                  # dry-run duplicate report
-meme-namer dedupe ~/memes --apply          # delete lossier duplicates
-meme-namer dedupe ~/memes --apply --quarantine  # move losers to _duplicates/
-meme-namer transcode ~/memes                     # normalize codecs on CPU (smallest files, default)
-meme-namer transcode ~/memes --encoder nvenc     # normalize codecs on NVIDIA GPU (faster)
-meme-namer transcode ~/memes --crf 26 --max-height 1080  # tighter compression / cap height
+meme-namer dedupe ~/memes                              # dry-run duplicate report
+meme-namer dedupe ~/memes --apply                      # delete lossier duplicates
+meme-namer dedupe ~/memes --apply --quarantine         # move losers to _duplicates/
+meme-namer transcode ~/memes --encoder cpu             # normalize codecs on CPU (smallest files)
+meme-namer transcode ~/memes --encoder nvenc           # normalize codecs on NVIDIA GPU (faster)
+meme-namer transcode ~/memes --encoder cpu --crf 26 --max-height 1080  # tighter compression / cap height
 meme-namer rename ~/memes -j 6 --limit 100 # analyze & rename 100 files with 6 workers
 meme-namer review ~/memes                  # approve/edit/pin pending human-named files
 
