@@ -1,0 +1,69 @@
+# meme-namer
+
+Single-file Python CLI that uses **Antigravity (`agy`)** + `ffmpeg` to turn a chaotic folder of downloaded memes (images, videos, GIFs, audio, PDFs) into instantly searchable files with universal Signal/mobile-friendly codecs.
+
+## What it does
+
+- **Multimodal keyword + verbatim text renaming** via `agy --print` (default `gemini-4-neon-low`, `--effort low`): extracts exact on-screen captions, spoken audio/lyrics/soundbites, characters, setting, meme template, and search keywords, packing them cleanly within Linux's 255-byte filename limit.
+- **Smart approval gate:**
+  - Scraped / hash / timestamp / camera filenames (`Video by ... [id]`, `no context memes - https...`, `02d88284...jpg`, `IMG_5762.webp`) are **auto-renamed immediately**.
+  - Human-readable filenames are **queued for approval** (preserving useful words from your existing title) so you review them with `[y]es / [e]dit / [p]in / [k]eep / [s]kip / [A]pprove all`.
+- **Universal codec normalization** (Signal / iOS / Android friendly):
+  - Converts VP9-in-MP4, AV1, HEVC, `.webm`, `.mkv`, `.mov`, 10-bit/4:4:4 video, and Opus/MP3 video audio → **H.264 (`yuv420p`, High@4.1) + AAC `.mp4` (`+faststart`)** (lossless remux when already H.264/AAC).
+  - Converts `.opus`/`.ogg`/`.mpa`/`.wma` audio → **`.mp3`**.
+  - Converts static `.webp`/`.avif`/`.heic` → **`.png`** (if lossless) or **`.jpg`** (`--keep-webp` to skip); animated `.webp` → **`.mp4`**.
+- **Duplicate & re-encode deduplication:**
+  - Finds exact SHA-256 duplicates, same source `[id]` copies, and perceptual visual re-encodes (via `ffmpeg` 64-bit dHash + multi-frame video fingerprints).
+  - Ranks copies by resolution, codec-adjusted bitrate, audio presence, and lossless format, keeping the higher-quality copy and deleting the lossier duplicate (or moving to `_duplicates/` with `--quarantine`). If the higher-quality copy had a scraped name and the loser had a human name, it adopts the human name automatically.
+- **Deletable SQLite FTS5 cache:**
+  - Stored at `~/.cache/meme-namer/cache.db` (respects `$XDG_CACHE_HOME`).
+  - Stores full verbatim transcripts, OCR text, characters, settings, jokes, and undo history (`meme-namer search`, `meme-namer undo`).
+  - Delete `~/.cache/meme-namer` at any time and re-run cleanly.
+- **Non-recursive & gitignore-style exclusions:**
+  - Top-level directory only by default (`--recursive` to descend).
+  - Respects `.meme-namer-ignore` inside the target directory (survives cache deletion).
+
+## Requirements
+
+- Python 3.10+ (standard library only — zero `pip` dependencies)
+- [`agy`](https://antigravity.google) (Antigravity CLI, logged in)
+- `ffmpeg` and `ffprobe`
+
+## Install
+
+```bash
+git clone https://github.com/KianBahasadri/meme-namer.git ~/meme-namer
+chmod +x ~/meme-namer/meme_namer.py
+ln -sf ~/meme-namer/meme_namer.py ~/.local/bin/meme-namer
+```
+
+## Usage
+
+```bash
+# Inspect folder stats, scraped vs human-named split, and cache state
+meme-namer status ~/memes
+
+# Preview full pipeline without touching files
+meme-namer run ~/memes --dry-run
+
+# Run full pipeline (dedupe -> transcode -> analyze & rename -> interactive review)
+meme-namer run ~/memes
+
+# Run individual stages
+meme-namer dedupe ~/memes                  # dry-run duplicate report
+meme-namer dedupe ~/memes --apply          # delete lossier duplicates
+meme-namer dedupe ~/memes --apply --quarantine  # move losers to _duplicates/
+meme-namer transcode ~/memes               # normalize unpopular codecs
+meme-namer rename ~/memes -j 6 --limit 100 # analyze & rename 100 files with 6 workers
+meme-namer review ~/memes                  # approve/edit/pin pending human-named files
+
+# Search full cached transcripts, text, characters, and keywords
+meme-namer search "bee movie lawyer"
+meme-namer search "courtroom" --paths-only
+
+# Pin files/globs so they are never renamed
+meme-namer ignore -d ~/memes "favorite.mp4" "TRIMMED_*"
+
+# Undo recent renames
+meme-namer undo --last 5
+```
