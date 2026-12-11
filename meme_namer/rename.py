@@ -59,11 +59,13 @@ AGY_BATCH_SCHEMA = json.dumps(
                                 "Meaningful visible captions, dialogue subtitles, tweets, or signs that are part of "
                                 "the meme/content verbatim. EXCLUDE boilerplate noise: copyright/fair-use disclaimers "
                                 "('I do not own...'), restoration/uploader credits, watermarks, 'Like/Share/Subscribe', "
-                                "phone status bars (carrier/time/battery), generic UI chrome ('Follow', 'Reply to...'), "
-                                "post dates/timestamps ('Jun 5', '2h'), engagement counts, and unknown/random social "
-                                "media usernames/handles (KEEP the author only if they are a notable public figure, "
-                                "brand, or iconic account like Elon Musk/Donald Trump/dril, or if the username is part "
-                                "of the joke). Return empty string if only boilerplate text appears."
+                                "phone status bars (carrier/time/battery), generic UI chrome ('Follow', 'Reply to...', "
+                                "'Haha'), post dates/timestamps ('Jun 5', '13 h'), engagement counts ('20.5k', '5 Awards'), "
+                                "generic news/link-preview domain headers ('UNILAD.CO.UK', 'DAILYMAIL.CO.UK' unless the "
+                                "outlet itself is part of the joke like The Onion), and unknown/random social media "
+                                "usernames/handles (KEEP the author only if they are a notable public figure, brand, "
+                                "or iconic account like Elon Musk/Donald Trump/dril, or if the username is part of the "
+                                "joke). Return empty string if only boilerplate text appears."
                             ),
                         },
                         "audio_transcript": {
@@ -207,29 +209,36 @@ AUDIT_BATCH_SIZE = 25
 
 
 def audit_filenames_with_agy(
-    paths: list[Path],
+    candidates: list[tuple[Path, str]],
     target_dir: Path,
     model: str,
     effort: str,
 ) -> dict[Path, tuple[bool, str]]:
-    """Fast text-only agy pass judging whether finished filenames violate current naming rules."""
-    path_map = {str(p): p for p in paths}
-    lines = [f"- {p}" for p in paths]
+    """Fast text-only agy pass judging whether (path, candidate_name) entries violate current naming rules."""
+    id_to_path: dict[str, Path] = {}
+    lines: list[str] = []
+    for idx, (p, name_to_check) in enumerate(candidates, 1):
+        cid = f"f{idx}"
+        id_to_path[cid] = p
+        lines.append(f"- {cid}: {name_to_check}")
+
     prompt = (
-        "Audit ONLY the filename text of each path listed below against the meme-naming rules. "
+        "Audit ONLY the candidate filename text after each ID listed below against the meme-naming rules. "
         "Do NOT call read_file, do NOT inspect any files, and do NOT run commands.\n\n"
-        "Mark `violates: true` if a filename clearly contains disallowed noise:\n"
+        "Mark `violates: true` if a candidate filename clearly contains disallowed noise:\n"
         "1. Copyright/fair-use disclaimers ('I do not own...', 'All rights reserved'), restoration/uploader credits, "
         "video watermarks, 'Like/Share/Subscribe', phone status bars (carrier/time/battery like 'T-Mobile 4 16 PM 4%'), "
-        "or generic UI chrome ('Follow', 'Reply to...').\n"
-        "2. Random/unknown social media usernames or @handles, post dates/timestamps ('Jun 5', '2h'), or engagement counts "
-        "(NOTE: famous public figures, brands, or iconic accounts like Elon Musk, Donald Trump, dril, etc., are ALLOWED).\n"
+        "or generic UI chrome ('Follow', 'Reply to...', 'Haha', 'ABO').\n"
+        "2. Random/unknown social media usernames or @handles, post dates/timestamps ('Jun 5', '13 h', '2 10 AM'), "
+        "engagement counts ('5 Awards', '20.5k'), or generic link-preview domain headers ('UNILAD.CO.UK', 'DAILYMAIL.CO.UK') "
+        "(NOTE: famous public figures, brands, iconic accounts like Elon Musk/Donald Trump/dril, or joke outlets like The Onion are ALLOWED).\n"
         "3. Profile-picture avatar filler or generic user labels ('profile picture', 'Twitter user', 'TikTok user', "
-        "'anime profile picture', or a fictional character clearly pulled only from a poster's pfp).\n"
-        "4. Raw scraper/platform IDs leaked into the title (e.g., 11-char YouTube IDs like 'V4A37PDduls', '92cwKCU8Z5c', or snowflake IDs).\n"
+        "'Facebook commenter', 'Reddit commenter', or a character clearly pulled only from a poster's pfp).\n"
+        "4. Raw scraper/platform/4chan IDs leaked into the title (e.g., YouTube IDs like 'V4A37PDduls', '92cwKCU8Z5c', "
+        "4chan 'Anonymous (ID ...)' / 'No.362050242', or snowflake IDs).\n"
         "5. Meaningful caption/punchline obviously cut off mid-thought because noise above wasted space.\n\n"
-        "Return an entry for EVERY path below with exact `path`, boolean `violates`, and concise `reason`.\n\n"
-        "Paths:\n" + "\n".join(lines)
+        "Return an entry for EVERY ID below with `path` set to the exact ID (e.g. 'f1'), boolean `violates`, and concise `reason`.\n\n"
+        "Candidates:\n" + "\n".join(lines)
     )
     cmd = [
         "agy",
@@ -260,14 +269,8 @@ def audit_filenames_with_agy(
 
     out: dict[Path, tuple[bool, str]] = {}
     for item in structured["items"]:
-        raw_p = str(item.get("path", "")).strip()
-        orig = path_map.get(raw_p)
-        if orig is None:
-            base = Path(raw_p).name
-            for k, v in path_map.items():
-                if Path(k).name == base:
-                    orig = v
-                    break
+        cid = str(item.get("path", "")).strip()
+        orig = id_to_path.get(cid)
         if orig is not None:
             out[orig] = (bool(item.get("violates")), str(item.get("reason") or "").strip())
     return out
@@ -313,8 +316,9 @@ def analyze_batch_with_agy(
             "3. `exact_text`: copy ONLY meaningful visible captions, subtitles, tweets, or signs that are part of the meme/joke verbatim. "
             "OMIT boilerplate noise that nobody searches for: copyright/fair-use disclaimers ('I do not own the shown footage', 'All rights reserved'), "
             "restoration/uploader credits, video watermarks, 'Like/Share/Subscribe' overlays, phone status bars (carrier/time/battery), "
-            "generic app UI chrome ('Follow', 'Reply to...'), post dates/timestamps ('Jun 5', '4:16 PM'), engagement counts, and unknown/random "
-            "social media usernames/display names (ONLY keep an author's name/handle if they are a notable public figure, brand, or iconic account "
+            "generic app UI chrome ('Follow', 'Reply to...', 'Haha'), post dates/timestamps ('Jun 5', '4:16 PM', '13 h'), engagement counts ('20.5k', '5 Awards'), "
+            "generic news/link-preview domain headers ('UNILAD.CO.UK', 'DAILYMAIL.CO.UK' unless the outlet itself is part of the joke like The Onion), "
+            "and unknown/random social media usernames/display names (ONLY keep an author's name/handle if they are a notable public figure, brand, or iconic account "
             "like Elon Musk, Donald Trump, dril, etc., or if the username itself is part of the joke). Leave empty if no meaningful text appears.\n"
             "4. `audio_transcript`: transcribe spoken dialogue, recognizable song lyrics/title, and notable sound effects.\n"
             "5. `audio_keywords`: concise searchable audio highlight — keep complete iconic quotes, song title + artist, or soundbite phrases intact.\n"
@@ -487,10 +491,14 @@ def build_searchable_filename(
     return f"{stem}{ext}"
 
 
-def _chunk_batches(items: list[tuple[Path, str, str, str | None]], batch_size: int) -> list[list[tuple[Path, str, str, str | None]]]:
+# Job tuple: (path, sha256, name_kind, hint_stem, target_status, audit_candidate_name)
+_RenameJob = tuple[Path, str, str, str | None, str, str]
+
+
+def _chunk_batches(items: list[_RenameJob], batch_size: int) -> list[list[_RenameJob]]:
     """Group small files into batches; keep large videos (>5MB) in single-file batches."""
-    small: list[tuple[Path, str, str, str | None]] = []
-    large: list[tuple[Path, str, str, str | None]] = []
+    small: list[_RenameJob] = []
+    large: list[_RenameJob] = []
     for it in items:
         p = it[0]
         try:
@@ -502,7 +510,7 @@ def _chunk_batches(items: list[tuple[Path, str, str, str | None]], batch_size: i
         else:
             small.append(it)
 
-    batches: list[list[tuple[Path, str, str, str | None]]] = []
+    batches: list[list[_RenameJob]] = []
     bs = max(1, batch_size)
     for i in range(0, len(small), bs):
         batches.append(small[i : i + bs])
@@ -523,22 +531,21 @@ def run_rename(
     dry_run: bool,
     auto_approve_all: bool,
     limit: int | None,
-    reanalyze_pending: bool = False,
-    reanalyze_done: str | None = None,
+    reanalyze: str | None = None,
 ) -> tuple[int, int, int]:
     """Analyze uncached files with agy, auto-rename scraped files, queue human-named files.
 
-    reanalyze_done modes (targeting status='renamed' files only):
-      - 'filename': fast text-only rule audit of current filenames, then full re-analysis + rename on violators only.
-      - 'full': full multimodal re-analysis + rename on every finished file from scratch.
+    reanalyze modes (targeting BOTH status='renamed' and status='pending_approval' files):
+      - 'filename': fast text-only rule audit of current/proposed names, then fresh multimodal
+                    re-analysis only on violators (renames 'renamed' files, updates 'pending_approval').
+      - 'full': fresh multimodal re-analysis on all 'renamed' and 'pending_approval' files.
     """
     files = discover_files(target_dir, recursive, patterns)
     if not files:
         print("No eligible media files found.")
         return (0, 0, 0)
 
-    # (path, sha256, name_kind, hint_stem)
-    to_process: list[tuple[Path, str, str, str | None]] = []
+    to_process: list[_RenameJob] = []
     already_done = 0
     already_pending = 0
 
@@ -553,10 +560,10 @@ def run_rename(
             if st in {"renamed", "kept"}:
                 if existing["current_path"] != str(p):
                     db.update_status_and_path(sha, st, p)
-                if reanalyze_done and st == "renamed":
+                if reanalyze and st == "renamed":
                     orig_kind = existing["name_kind"] or "scraped"
                     orig_hint = Path(existing["original_path"]).stem if orig_kind == "human" else None
-                    to_process.append((p, sha, orig_kind, orig_hint))
+                    to_process.append((p, sha, orig_kind, orig_hint, "renamed", p.name))
                     if limit is not None and len(to_process) >= limit:
                         break
                     continue
@@ -565,43 +572,46 @@ def run_rename(
             if st == "pending_approval":
                 if existing["current_path"] != str(p):
                     db.update_status_and_path(sha, st, p)
-                if reanalyze_pending:
+                if reanalyze:
                     kind = existing["name_kind"] or classify_filename(p.name)
                     hint = p.stem if kind == "human" else None
-                    to_process.append((p, sha, kind, hint))
+                    audit_name = existing["proposed_name"] or p.name
+                    to_process.append((p, sha, kind, hint, "pending_approval", audit_name))
                     if limit is not None and len(to_process) >= limit:
                         break
                     continue
                 already_pending += 1
                 continue
-        if reanalyze_pending or reanalyze_done:
+        if reanalyze:
             continue
         kind = classify_filename(p.name)
-        to_process.append((p, sha, kind, p.stem if kind == "human" else None))
+        to_process.append((p, sha, kind, p.stem if kind == "human" else None, "new", p.name))
         if limit is not None and len(to_process) >= limit:
             break
 
-    if reanalyze_done == "filename":
+    if reanalyze == "filename":
+        n_ren = sum(1 for x in to_process if x[4] == "renamed")
+        n_pend = sum(1 for x in to_process if x[4] == "pending_approval")
         print(
-            f"[rename] Auditing {len(to_process)} finished filename(s) against naming rules "
-            f"(filename-only, {model}/{effort})..."
+            f"[rename] Auditing {len(to_process)} name(s) against rules "
+            f"({n_ren} renamed, {n_pend} pending review | filename-only, {model}/{effort})..."
         )
         if not to_process:
             return (0, already_pending, 0)
 
         audit_chunks = [to_process[i : i + AUDIT_BATCH_SIZE] for i in range(0, len(to_process), AUDIT_BATCH_SIZE)]
-        violators: list[tuple[Path, str, str, str | None]] = []
+        violators: list[_RenameJob] = []
         audit_errors = 0
         audit_lock = threading.Lock()
         audited = 0
 
-        def _audit_chunk(chunk: list[tuple[Path, str, str, str | None]]) -> None:
+        def _audit_chunk(chunk: list[_RenameJob]) -> None:
             nonlocal audit_errors, audited
             if STOP_EVENT.is_set():
                 return
-            paths = [x[0] for x in chunk]
+            candidates = [(x[0], x[5]) for x in chunk]
             try:
-                verdicts = audit_filenames_with_agy(paths, target_dir, model, effort)
+                verdicts = audit_filenames_with_agy(candidates, target_dir, model, effort)
             except Exception as exc:
                 with audit_lock:
                     audit_errors += len(chunk)
@@ -610,29 +620,32 @@ def run_rename(
             with audit_lock:
                 for entry in chunk:
                     audited += 1
-                    p = entry[0]
+                    p, _, _, _, bucket, audit_name = entry
                     violates, reason = verdicts.get(p, (False, ""))
                     if violates:
                         violators.append(entry)
-                        print(f"  VIOLATION [{audited}/{len(to_process)}] {p.name}\n      why: {reason}")
+                        tag = "PENDING" if bucket == "pending_approval" else "RENAMED"
+                        print(f"  VIOLATION [{audited}/{len(to_process)} | {tag}] {audit_name}\n      why: {reason}")
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
             futs = [ex.submit(_audit_chunk, c) for c in audit_chunks]
             for f in concurrent.futures.as_completed(futs):
                 f.result()
 
+        v_ren = sum(1 for x in violators if x[4] == "renamed")
+        v_pend = sum(1 for x in violators if x[4] == "pending_approval")
         print(
             f"[rename] Filename audit complete: {len(violators)}/{len(to_process)} violated rules "
-            f"({audit_errors} audit errors)."
+            f"({v_ren} renamed, {v_pend} pending review | {audit_errors} audit errors)."
         )
         if not violators:
             return (0, already_pending, audit_errors)
         if dry_run:
-            print(f"[rename] Dry-run only — {len(violators)} file(s) would be re-analyzed and renamed.")
+            print(f"[rename] Dry-run only — {len(violators)} file(s) would be freshly re-analyzed.")
             return (0, already_pending, audit_errors)
         to_process = violators
 
-    mode_tag = f" [reanalyze-done:{reanalyze_done}]" if reanalyze_done else (" [reanalyze-pending]" if reanalyze_pending else "")
+    mode_tag = f" [reanalyze:{reanalyze}]" if reanalyze else ""
     print(
         f"[rename]{mode_tag} {len(files)} eligible | {already_done} already processed | "
         f"{already_pending} pending approval | {len(to_process)} to analyze with {model} ({effort})"
@@ -648,7 +661,14 @@ def run_rename(
     lock = threading.Lock()
     start_ts = time.time()
 
-    def _handle_result(p: Path, sha: str, kind: str, hint_stem: str | None, analysis: dict[str, Any]) -> None:
+    def _handle_result(
+        p: Path,
+        sha: str,
+        kind: str,
+        hint_stem: str | None,
+        bucket: str,
+        analysis: dict[str, Any],
+    ) -> None:
         nonlocal auto_renamed, queued_approval, processed
         existing_hint = hint_stem if kind == "human" else None
         proposed = build_searchable_filename(analysis, p.suffix.lower(), existing_human_stem=existing_hint)
@@ -675,10 +695,12 @@ def run_rename(
             "proposed_name": proposed,
         }
 
-        should_auto = (kind == "scraped") or auto_approve_all or bool(reanalyze_done)
-        if should_auto:
-            action_label = "REANALYZE" if reanalyze_done else "AUTO"
-            history_action = "reanalyze_rename" if reanalyze_done else "auto_rename"
+        # Apply directly on disk if: already renamed (reanalyze), scraped, or --auto-approve-all.
+        # Pending review files stay pending_approval unless --auto-approve-all is explicitly set.
+        should_apply = (bucket == "renamed") or (bucket == "new" and kind == "scraped") or auto_approve_all
+        if should_apply:
+            action_label = "REANALYZE" if bucket == "renamed" else "AUTO"
+            history_action = "reanalyze_rename" if bucket == "renamed" else "auto_rename"
             if dry_run:
                 with lock:
                     processed += 1
@@ -708,21 +730,24 @@ def run_rename(
             with lock:
                 processed += 1
                 queued_approval += 1
-                tag = "DRY-RUN REVIEW" if dry_run else "QUEUED REVIEW "
+                if bucket == "pending_approval":
+                    tag = "DRY-RUN REFRESH" if dry_run else "REFRESH REVIEW "
+                else:
+                    tag = "DRY-RUN REVIEW " if dry_run else "QUEUED REVIEW  "
                 print(f"  [{processed}/{len(to_process)}] {tag} {p.name}\n      ?> {proposed}")
 
-    def _process_batch(batch: list[tuple[Path, str, str, str | None]]) -> None:
+    def _process_batch(batch: list[_RenameJob]) -> None:
         nonlocal errors
         if STOP_EVENT.is_set():
             return
-        agy_input = [(p, kind, hint) for p, _, kind, hint in batch]
+        agy_input = [(p, kind, hint) for p, _, kind, hint, _, _ in batch]
         results: dict[Path, dict[str, Any]] = {}
         try:
             results = analyze_batch_with_agy(agy_input, target_dir, model, effort)
         except Exception as exc:
             print(f"  [!] Batch call failed ({len(batch)} files): {exc}", file=sys.stderr)
 
-        for p, sha, kind, hint in batch:
+        for p, sha, kind, hint, bucket, _ in batch:
             if STOP_EVENT.is_set():
                 return
             if p not in results:
@@ -737,7 +762,7 @@ def run_rename(
                     continue
             if p in results:
                 try:
-                    _handle_result(p, sha, kind, hint, results[p])
+                    _handle_result(p, sha, kind, hint, bucket, results[p])
                 except Exception as exc:
                     with lock:
                         errors += 1
@@ -752,9 +777,9 @@ def run_rename(
         for f in concurrent.futures.as_completed(futs):
             f.result()
 
-    total_pending = already_pending + queued_approval
+    total_pending = len(db.list_pending(target_dir)) if not dry_run else (already_pending + queued_approval)
     print(
-        f"\n[rename] Done: {auto_renamed} auto-renamed, {queued_approval} newly queued for approval "
+        f"\n[rename] Done: {auto_renamed} renamed, {queued_approval} queued/refreshed for review "
         f"({total_pending} total pending), {errors} errors."
     )
     return (auto_renamed, total_pending, errors)
