@@ -13,7 +13,7 @@ Multimodal meme analysis, filename construction, and interactive approval live i
   - Image: 1 frame, max 1280px wide, JPEG `-q:v 4` (`.jpg`, `timeout=120`).
   - Temp previews are always unlinked in `finally:`.
 - **Subprocess call**: invokes `agy --print <prompt> --model <model> --effort <effort> --mode plan --output-format json --json-schema AGY_BATCH_SCHEMA` (adding `--add-dir <tmp_dir>` when previews exist, `cwd=target_dir`, `timeout=240`). For `"human"` files, the prompt includes the existing stem (stripped of `RE_BRACKET_ID`) as a preservation hint.
-- **Schema (`AGY_BATCH_SCHEMA`)**: returns `{items: [{path, exact_text, audio_transcript, audio_keywords, characters[], setting, joke_or_template, keywords[]}]}`. `exact_text` explicitly omits boilerplate noise (copyright/fair-use disclaimers, restoration/uploader credits, watermarks, Like/Share/Subscribe overlays, phone status bars, generic UI chrome). Items missed in a batch call are retried individually once.
+- **Schema (`AGY_BATCH_SCHEMA`)**: returns `{items: [{path, exact_text, audio_transcript, audio_keywords, characters[], setting, joke_or_template, keywords[]}]}`. `exact_text` omits boilerplate noise (copyright/fair-use disclaimers, restoration/uploader credits, watermarks, Like/Share/Subscribe overlays, phone status bars, generic UI chrome, post timestamps/engagement counts, and random/unknown social handles unless the author is notable or part of the joke); `characters` omits tiny profile-picture avatars and generic `"Twitter user"`/`"TikTok user"` placeholders. Items missed in a batch call are retried individually once.
 
 ## Searchable Filename Assembly (`build_searchable_filename`)
 

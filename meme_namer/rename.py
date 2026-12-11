@@ -58,9 +58,12 @@ AGY_BATCH_SCHEMA = json.dumps(
                             "description": (
                                 "Meaningful visible captions, dialogue subtitles, tweets, or signs that are part of "
                                 "the meme/content verbatim. EXCLUDE boilerplate noise: copyright/fair-use disclaimers "
-                                "('I do not own...'), restoration/uploader credits, watermarks/handles, "
-                                "'Like/Share/Subscribe', phone status bars (carrier/time/battery), and generic UI "
-                                "chrome ('Follow', 'Reply to...'). Return empty string if only boilerplate text appears."
+                                "('I do not own...'), restoration/uploader credits, watermarks, 'Like/Share/Subscribe', "
+                                "phone status bars (carrier/time/battery), generic UI chrome ('Follow', 'Reply to...'), "
+                                "post dates/timestamps ('Jun 5', '2h'), engagement counts, and unknown/random social "
+                                "media usernames/handles (KEEP the author only if they are a notable public figure, "
+                                "brand, or iconic account like Elon Musk/Donald Trump/dril, or if the username is part "
+                                "of the joke). Return empty string if only boilerplate text appears."
                             ),
                         },
                         "audio_transcript": {
@@ -74,7 +77,11 @@ AGY_BATCH_SCHEMA = json.dumps(
                         "characters": {
                             "type": "array",
                             "items": {"type": "string"},
-                            "description": "People, celebrities, fictional characters, animals, or archetypes shown.",
+                            "description": (
+                                "People, celebrities, fictional characters, animals, or archetypes actually depicted in "
+                                "the meme. OMIT tiny social-media profile-picture avatars and generic placeholders like "
+                                "'Twitter user' or 'TikTok user' unless the avatar itself is part of the joke."
+                            ),
                         },
                         "setting": {
                             "type": "string",
@@ -202,11 +209,15 @@ def analyze_batch_with_agy(
             "2. Set each item's `path` to the exact file path listed below.\n"
             "3. `exact_text`: copy ONLY meaningful visible captions, subtitles, tweets, or signs that are part of the meme/joke verbatim. "
             "OMIT boilerplate noise that nobody searches for: copyright/fair-use disclaimers ('I do not own the shown footage', 'All rights reserved'), "
-            "restoration/uploader credits, video watermarks or social handles (unless part of the joke), 'Like/Share/Subscribe' overlays, "
-            "phone status bars (carrier/time/battery), and generic app UI chrome ('Follow', 'Reply to...'). Leave empty if no meaningful text appears.\n"
+            "restoration/uploader credits, video watermarks, 'Like/Share/Subscribe' overlays, phone status bars (carrier/time/battery), "
+            "generic app UI chrome ('Follow', 'Reply to...'), post dates/timestamps ('Jun 5', '4:16 PM'), engagement counts, and unknown/random "
+            "social media usernames/display names (ONLY keep an author's name/handle if they are a notable public figure, brand, or iconic account "
+            "like Elon Musk, Donald Trump, dril, etc., or if the username itself is part of the joke). Leave empty if no meaningful text appears.\n"
             "4. `audio_transcript`: transcribe spoken dialogue, recognizable song lyrics/title, and notable sound effects.\n"
             "5. `audio_keywords`: concise searchable audio highlight — keep complete iconic quotes, song title + artist, or soundbite phrases intact.\n"
-            "6. `characters`, `setting`, `joke_or_template`, `keywords`: be specific and rich with searchable names, "
+            "6. `characters`: list only people, celebrities, fictional characters, or animals actually depicted in the meme — "
+            "OMIT tiny social-media profile-picture avatars and generic filler like 'Twitter user' or 'TikTok user' unless the avatar is part of the joke.\n"
+            "7. `setting`, `joke_or_template`, `keywords`: be specific and rich with searchable names, "
             "shows/movies/games, locations, meme templates, emotions, and synonyms someone would type to find this meme.\n\n"
             "Files:\n" + "\n".join(lines)
         )
