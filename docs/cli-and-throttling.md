@@ -41,8 +41,9 @@ Worker-bearing commands (`run`, `rename`, `transcode`, `dedupe`) accept:
 Default worker resolution in `main()`:
 - With `--low-priority`: `nice=19`, `ionice=idle`, `ffmpeg_threads=max(1, cpu_count // 5)`, `workers=2`, `dedupe_workers=2`, `audit_workers=2` (any explicitly passed flag wins).
 - Without `--low-priority`:
-  - `DEFAULT_WORKERS = 6` for `rename`, `transcode`, and `dedupe` AI-judging concurrency (tuned for Antigravity's dynamic, token-cost-weighted quota model: Google publishes no fixed RPM/concurrency cap, and all Gemini models share a rolling 5-hour + weekly bucket while Claude/GPT models share a separate bucket; `6` keeps multimodal `ffmpeg` preview bursts and memory modest while running 50% faster than `4`).
-  - `DEFAULT_AUDIT_WORKERS = 8` for lightweight text-only `--reanalyze filename` audit passes (zero `ffmpeg` or media reads; overridden if `-j` or `--low-priority` is set).
+  - `DEFAULT_WORKERS = 12` for `agy`-bound stages (`rename` multimodal batches and `dedupe` AI quality judging; `_PREVIEW_SEM = Semaphore(3)` in `meme_namer/rename.py` caps simultaneous `ffmpeg` preview encodes so 12 parallel `agy` calls don't dogpile CPU). Benchmarked cleanly at 12/12 and 16/16 with zero 429s; diminishing returns start past ~12–16 due to local CLI startup and backend queueing.
+  - `DEFAULT_AUDIT_WORKERS = 16` for lightweight text-only `--reanalyze filename` audit passes (zero `ffmpeg` or media reads; overridden if `-j` or `--low-priority` is set).
+  - `DEFAULT_TRANSCODE_WORKERS = 4` for CPU/GPU `transcode` (overridden by `-j` or `--low-priority`; NVENC still caps at 3).
   - `DEFAULT_DEDUPE_WORKERS = min(os.cpu_count() or 4, 32)` for `dedupe` fingerprinting (both standalone `dedupe` and the dedupe stage of `run`).
 
 ## Signal Handling & Bottom Progress Bar

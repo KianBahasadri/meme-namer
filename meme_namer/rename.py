@@ -142,6 +142,9 @@ AGY_BATCH_SCHEMA = json.dumps(
 )
 
 
+_PREVIEW_SEM = threading.Semaphore(3)
+
+
 def _make_agy_preview(path: Path) -> Path | None:
     """Create a small H.264/AAC .mp4 preview in cache tmp dir for oversized or non-native media."""
     ext = path.suffix.lower()
@@ -195,7 +198,8 @@ def _make_agy_preview(path: Path) -> Path | None:
     else:
         return None
 
-    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    with _PREVIEW_SEM:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
     if r.returncode == 0 and out.exists() and out.stat().st_size > 0:
         return out
     return None

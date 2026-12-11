@@ -14,6 +14,7 @@ from . import (
     DEFAULT_DEDUPE_WORKERS,
     DEFAULT_EFFORT,
     DEFAULT_MODEL,
+    DEFAULT_TRANSCODE_WORKERS,
     DEFAULT_WORKERS,
     IGNORE_FILENAME,
     STOP_EVENT,
@@ -334,7 +335,12 @@ def main(argv: list[str] | None = None) -> int:
                     dedupe_workers = 2
             else:
                 if workers is None:
-                    workers = DEFAULT_DEDUPE_WORKERS if args.command == "dedupe" else DEFAULT_WORKERS
+                    if args.command == "dedupe":
+                        workers = DEFAULT_DEDUPE_WORKERS
+                    elif args.command == "transcode":
+                        workers = DEFAULT_TRANSCODE_WORKERS
+                    else:
+                        workers = DEFAULT_WORKERS
                 if dedupe_workers is None:
                     dedupe_workers = DEFAULT_DEDUPE_WORKERS
             apply_process_throttling(nice_level, ionice_mode, ffmpeg_threads, workers)
@@ -424,9 +430,10 @@ def main(argv: list[str] | None = None) -> int:
                     convert_webp=not args.keep_webp,
                     ffmpeg_threads=ffmpeg_threads,
                 )
+                tc_w = workers if (explicit_workers is not None or low_prio) else DEFAULT_TRANSCODE_WORKERS
                 converted = run_transcode(
                     target_dir, db, args.recursive, patterns,
-                    dry_run=args.dry_run, convert_webp=not args.keep_webp, workers=workers,
+                    dry_run=args.dry_run, convert_webp=not args.keep_webp, workers=tc_w,
                     opts=topts,
                 )
                 if not args.dry_run:
