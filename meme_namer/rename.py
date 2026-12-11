@@ -5,11 +5,16 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
+import termios
+import textwrap
 import threading
 import time
+import tty
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +22,6 @@ from . import (
     AGY_DIRECT_MAX_BYTES,
     AGY_NATIVE_EXTS,
     AGY_TIMEOUT_SECONDS,
-    DEFAULT_EFFORT,
-    DEFAULT_MODEL,
     IGNORE_FILENAME,
     MAX_FILENAME_BYTES,
     RE_BRACKET_ID,
@@ -27,7 +30,6 @@ from . import (
     TARGET_STEM_BYTES,
     get_ffmpeg_threads,
     get_tmp_dir,
-    require_binaries,
 )
 from .cache import CacheDB
 from .discovery import (
@@ -171,7 +173,6 @@ def analyze_batch_with_agy(
     target_dir: Path,
     model: str,
     effort: str,
-    extra_instruction: str = "",
 ) -> dict[Path, dict[str, Any]]:
     """Invoke headless `agy --print --mode plan --json-schema` on a batch of (path, name_kind)."""
     previews: dict[Path, Path] = {}
@@ -193,7 +194,6 @@ def analyze_batch_with_agy(
                     hint = f" (existing human filename hint: {clean_hint!r} — preserve useful context/terms from it)"
             lines.append(f"- {inspect_path}{hint}")
 
-        extra_rule = f"\n7. User feedback for this retry: {extra_instruction.strip()}\n" if extra_instruction.strip() else "\n"
         prompt = (
             "Call read_file in parallel on EVERY file listed below, inspect the visual content, on-screen text, "
             "and audio/music/dialogue (if video/audio), and return JSON matching the schema.\n"
@@ -207,8 +207,7 @@ def analyze_batch_with_agy(
             "4. `audio_transcript`: transcribe spoken dialogue, recognizable song lyrics/title, and notable sound effects.\n"
             "5. `audio_keywords`: concise searchable audio highlight — keep complete iconic quotes, song title + artist, or soundbite phrases intact.\n"
             "6. `characters`, `setting`, `joke_or_template`, `keywords`: be specific and rich with searchable names, "
-            "shows/movies/games, locations, meme templates, emotions, and synonyms someone would type to find this meme."
-            f"{extra_rule}\n"
+            "shows/movies/games, locations, meme templates, emotions, and synonyms someone would type to find this meme.\n\n"
             "Files:\n" + "\n".join(lines)
         )
 
@@ -577,20 +576,160 @@ def run_rename(
     return (auto_renamed, total_pending, errors)
 
 
-def run_review(
-    target_dir: Path,
-    db: CacheDB,
-    model: str | None = None,
-    effort: str | None = None,
-) -> int:
+# ANSI helpers for interactive review UI
+_RESET = "\033[0m"
+_BOLD = "\033[1m"
+_DIM = "\033[2m"
+_RED = "\033[31m"
+_GREEN = "\033[32m"
+_YELLOW = "\033[33m"
+_CYAN = "\033[36m"
+_CLEAR_SCREEN = "\033[2J\033[H"
+
+
+def _read_single_key(prompt_text: str, use_raw: bool) -> str:
+    """Read one keypress on an interactive TTY (no Enter needed), or fall back to input()."""
+    if not use_raw:
+        raw = input(prompt_text).strip()
+        return raw if raw else "y"
+    sys.stdout.write(prompt_text)
+    sys.stdout.flush()
+    fd = sys.stdin.fileno()
+    old_settings = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        ch = sys.stdin.read(1)
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    if ch in ("\x03", "\x04"):  # Ctrl+C / Ctrl+D
+        raise KeyboardInterrupt
+    if ch in ("\r", "\n"):
+        return "y"
+    return ch
+
+
+def _wrap_block(text: str, width: int, indent: str = "    ") -> list[str]:
+    clean = RE_WHITESPACE.sub(" ", text.replace("\n", " ").replace("\r", " ")).strip()
+    if not clean:
+        return []
+    wrap_w = max(30, width - len(indent))
+    return [indent + line for line in textwrap.wrap(clean, width=wrap_w, break_long_words=True, break_on_hyphens=False)]
+
+
+def _render_review_card(
+    idx: int,
+    total: int,
+    cur: Path,
+    row: dict[str, Any],
+    stats: dict[str, int],
+    notice: str,
+    use_color: bool,
+) -> str:
+    cols = shutil.get_terminal_size((100, 30)).columns
+    width = min(cols, 110)
+    rule = "─" * max(40, width)
+
+    def c(code: str, s: str) -> str:
+        return f"{code}{s}{_RESET}" if use_color else s
+
+    lines: list[str] = []
+    n_app = stats["approved"]
+    n_redo = stats["redone"]
+    n_kept = stats["kept"]
+    n_skip = stats["skipped"]
+    progress = (
+        f"  {c(_GREEN, f'✓ {n_app} renamed')}  "
+        f"{c(_YELLOW, f'↺ {n_redo} redo')}  "
+        f"{c(_DIM, f'· {n_kept} kept  · {n_skip} skipped')}"
+    )
+    lines.append(f"{c(_BOLD + _CYAN, 'meme-namer review')}  {c(_BOLD, f'[{idx}/{total}]')}{progress}")
+    lines.append(c(_DIM, rule))
+
+    if notice:
+        lines.append(c(_YELLOW, f"  {notice}"))
+        lines.append("")
+
+    # Current filename
+    lines.append(f"  {c(_BOLD + _RED, 'CURRENT NAME:')}")
+    lines.extend(c(_BOLD, ln) for ln in _wrap_block(cur.name, width))
+    lines.append("")
+
+    # Proposed filename (highlight segments & show byte count)
+    proposed = str(row["proposed_name"])
+    prop_bytes = len(proposed.encode("utf-8"))
+    lines.append(f"  {c(_BOLD + _GREEN, 'NEW NAME:')}  {c(_DIM, f'({prop_bytes}/255 bytes)')}")
+    stem = Path(proposed).stem
+    ext = Path(proposed).suffix
+    parts = [p.strip() for p in stem.split(" - ") if p.strip()]
+    if len(parts) > 1:
+        for pi, part in enumerate(parts):
+            suffix = ext if pi == len(parts) - 1 else ""
+            bullet = "▸ " if pi == 0 else "  "
+            wrapped = _wrap_block(f"{part}{suffix}", width, indent="      ")
+            if wrapped:
+                first = wrapped[0]
+                first = "    " + c(_DIM, bullet) + (c(_BOLD, first[6:]) if pi == 0 else first[6:])
+                lines.append(first)
+                lines.extend(wrapped[1:])
+    else:
+        lines.extend(c(_BOLD, ln) for ln in _wrap_block(proposed, width))
+
+    # Context details (single-line sanitized so newlines never break indentation)
+    details: list[tuple[str, str]] = []
+    for label, key in (("Text ", "exact_text"), ("Audio", "audio_keywords"), ("Chars", "characters")):
+        val = RE_WHITESPACE.sub(" ", str(row.get(key) or "").replace("\n", " ")).strip()
+        if val:
+            details.append((label, val[:180] + ("…" if len(val) > 180 else "")))
+    if details:
+        lines.append("")
+        lines.append(f"  {c(_DIM, 'CONTEXT:')}")
+        for label, val in details:
+            wrapped = _wrap_block(val, width, indent="            ")
+            if wrapped:
+                lines.append(f"    {c(_CYAN, label)} : {wrapped[0].lstrip()}")
+                lines.extend(wrapped[1:])
+
+    lines.append("")
+    lines.append(c(_DIM, rule))
+    keys_row1 = (
+        f"  {c(_BOLD + _GREEN, '[Enter/y]')} Rename     "
+        f"{c(_BOLD + _YELLOW, '[r]')} Redo later    "
+        f"{c(_BOLD, '[k]')} Keep current   "
+        f"{c(_BOLD, '[p]')} Pin (ignore)"
+    )
+    keys_row2 = (
+        f"  {c(_BOLD, '[e]')} Edit name        "
+        f"{c(_BOLD + _CYAN, '[o]')} Open file     "
+        f"{c(_BOLD, '[s]')} Skip           "
+        f"{c(_BOLD, '[A]')} Rename all    "
+        f"{c(_BOLD + _RED, '[q]')} Quit"
+    )
+    lines.append(keys_row1)
+    lines.append(keys_row2)
+    return "\n".join(lines)
+
+
+def _open_file_preview(path: Path) -> str:
+    opener = shutil.which("xdg-open") or shutil.which("open")
+    if not opener:
+        return "No file opener (xdg-open) found on PATH."
+    try:
+        subprocess.Popen([opener, str(path)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return f"Opened preview: {path.name}"
+    except OSError as exc:
+        return f"Could not open preview: {exc}"
+
+
+def run_review(target_dir: Path, db: CacheDB) -> int:
     pending = db.list_pending(target_dir)
     if not pending:
         print("[review] No human-named files pending approval.")
         return 0
 
-    print(f"[review] {len(pending)} human-named file(s) awaiting approval.")
-    print("  Commands: [y]es rename | [e]dit | [r]edo (re-run AI) | [p]in (keep & ignore) | [k]eep (once) | [s]kip | [A]pprove all | [q]uit\n")
-    approved = 0
+    is_tty = sys.stdin.isatty() and sys.stdout.isatty()
+    stats = {"approved": 0, "redone": 0, "kept": 0, "pinned": 0, "skipped": 0}
     approve_all = False
     quit_requested = False
 
@@ -602,125 +741,107 @@ def run_review(
             db.update_status_and_path(row["sha256"], "missing", cur)
             continue
 
-        item = dict(row)
-        while True:
-            proposed = item["proposed_name"]
-            print(f"({idx}/{len(pending)})")
-            print(f"  CURRENT : {cur.name}")
-            print(f"  PROPOSED: {proposed}")
-            if item["exact_text"]:
-                print(f"  TEXT    : {item['exact_text'][:140]}")
-            if item["audio_keywords"]:
-                print(f"  AUDIO   : {item['audio_keywords'][:140]}")
+        row_dict = dict(row)
+        proposed = row_dict["proposed_name"]
+        notice = ""
 
+        while True:
             if approve_all:
                 choice = "y"
             else:
+                if is_tty:
+                    sys.stdout.write(_CLEAR_SCREEN)
+                print(_render_review_card(idx, len(pending), cur, row_dict, stats, notice, use_color=is_tty))
+                notice = ""
                 try:
-                    choice = input("  Action [y/e/r/p/k/s/A/q] (default y): ").strip() or "y"
+                    choice = _read_single_key("\n  > ", use_raw=is_tty)
                 except (EOFError, KeyboardInterrupt):
-                    print("\n[review] Stopped.")
                     quit_requested = True
                     break
 
             if choice == "q":
                 quit_requested = True
                 break
+
+            if choice == "o":
+                notice = _open_file_preview(cur)
+                continue
+
             if choice == "A":
+                rem = len(pending) - idx + 1
+                try:
+                    confirm = input(f"  Rename all {rem} remaining pending files without reviewing? [y/N]: ").strip().lower()
+                except (EOFError, KeyboardInterrupt):
+                    quit_requested = True
+                    break
+                if confirm != "y":
+                    notice = "Cancelled rename-all."
+                    continue
                 approve_all = True
                 choice = "y"
 
-            if choice == "r":
-                require_binaries("agy", "ffmpeg", "ffprobe")
-                try:
-                    hint = input("  Redo hint (optional, Enter to just retry): ").strip()
-                except (EOFError, KeyboardInterrupt):
-                    print("\n[review] Stopped.")
-                    quit_requested = True
-                    break
-                eff_model = model or item.get("model") or DEFAULT_MODEL
-                eff_effort = effort or item.get("effort") or DEFAULT_EFFORT
-                print(f"  -> Re-analyzing with {eff_model} ({eff_effort})...")
-                try:
-                    kind = item.get("name_kind") or "human"
-                    res = analyze_batch_with_agy(
-                        [(cur, kind)], target_dir, eff_model, eff_effort, extra_instruction=hint
-                    )
-                    analysis = res.get(cur)
-                    if not analysis:
-                        print("  [!] No analysis returned; keeping previous proposal.\n")
-                        continue
-                    existing_hint = cur.stem if kind == "human" else None
-                    new_proposed = build_searchable_filename(analysis, cur.suffix.lower(), existing_human_stem=existing_hint)
-                    st = cur.stat()
-                    rec = {
-                        "sha256": item["sha256"],
-                        "original_path": item["original_path"],
-                        "current_path": str(cur),
-                        "dir_path": str(cur.parent),
-                        "file_size": st.st_size,
-                        "mtime": st.st_mtime,
-                        "name_kind": kind,
-                        "status": "pending_approval",
-                        "model": eff_model,
-                        "effort": eff_effort,
-                        "exact_text": str(analysis.get("exact_text") or ""),
-                        "audio_transcript": str(analysis.get("audio_transcript") or ""),
-                        "audio_keywords": str(analysis.get("audio_keywords") or ""),
-                        "characters": ", ".join(str(x) for x in (analysis.get("characters") or [])),
-                        "setting": str(analysis.get("setting") or ""),
-                        "joke_or_template": str(analysis.get("joke_or_template") or ""),
-                        "keywords": ", ".join(str(x) for x in (analysis.get("keywords") or [])),
-                        "proposed_name": new_proposed,
-                    }
-                    db.upsert_file(rec)
-                    item = rec
-                    print()
-                    continue
-                except Exception as exc:
-                    print(f"  [!] Re-analysis failed: {exc}\n")
-                    continue
-
             if choice == "y":
-                dest = unique_target_path(cur.with_name(proposed), sha256_hint=item["sha256"])
+                dest = unique_target_path(cur.with_name(proposed), sha256_hint=row_dict["sha256"])
                 if dest != cur:
                     cur.rename(dest)
-                    db.record_history(item["sha256"], cur, dest, "approved_rename")
-                db.update_status_and_path(item["sha256"], "renamed", dest, proposed_name=dest.name)
-                approved += 1
-                print(f"  -> Renamed to: {dest.name}\n")
-            elif choice == "e":
+                    db.record_history(row_dict["sha256"], cur, dest, "approved_rename")
+                db.update_status_and_path(row_dict["sha256"], "renamed", dest, proposed_name=dest.name)
+                stats["approved"] += 1
+                break
+
+            if choice == "r":
+                # Reject immediately and return file to the unanalyzed pool (non-blocking)
+                db.delete_file(row_dict["sha256"])
+                stats["redone"] += 1
+                break
+
+            if choice == "e":
                 try:
-                    custom = input(f"  New filename (blank to keep extension {cur.suffix}): ").strip()
+                    custom = input(f"  New name (blank to cancel; keeps {cur.suffix}): ").strip()
                 except (EOFError, KeyboardInterrupt):
-                    print("\n[review] Stopped.")
                     quit_requested = True
                     break
                 if not custom:
-                    print("  -> Skipped.\n")
-                    break
+                    notice = "Edit cancelled."
+                    continue
                 if not custom.lower().endswith(cur.suffix.lower()):
                     custom = f"{clean_text(custom)}{cur.suffix.lower()}"
                 else:
                     stem_part = clean_text(Path(custom).stem)
                     custom = f"{stem_part}{Path(custom).suffix.lower()}"
-                dest = unique_target_path(cur.with_name(custom), sha256_hint=item["sha256"])
+                dest = unique_target_path(cur.with_name(custom), sha256_hint=row_dict["sha256"])
                 if dest != cur:
                     cur.rename(dest)
-                    db.record_history(item["sha256"], cur, dest, "edited_rename")
-                db.update_status_and_path(item["sha256"], "renamed", dest, proposed_name=dest.name)
-                approved += 1
-                print(f"  -> Renamed to: {dest.name}\n")
-            elif choice == "p":
-                append_ignore_pattern(target_dir, cur.name)
-                db.update_status_and_path(item["sha256"], "kept", cur)
-                print(f"  -> Pinned in {IGNORE_FILENAME} and kept.\n")
-            elif choice == "k":
-                db.update_status_and_path(item["sha256"], "kept", cur)
-                print("  -> Kept original name.\n")
-            else:
-                print("  -> Skipped (remains pending).\n")
-            break
+                    db.record_history(row_dict["sha256"], cur, dest, "edited_rename")
+                db.update_status_and_path(row_dict["sha256"], "renamed", dest, proposed_name=dest.name)
+                stats["approved"] += 1
+                break
 
-    print(f"[review] Approved {approved} rename(s).")
-    return approved
+            if choice == "p":
+                append_ignore_pattern(target_dir, cur.name)
+                db.update_status_and_path(row_dict["sha256"], "kept", cur)
+                stats["kept"] += 1
+                stats["pinned"] += 1
+                break
+
+            if choice == "k":
+                db.update_status_and_path(row_dict["sha256"], "kept", cur)
+                stats["kept"] += 1
+                break
+
+            if choice == "s":
+                stats["skipped"] += 1
+                break
+
+            notice = f"Unknown key {choice!r} — press y, r, k, p, e, o, s, A, or q."
+
+    if is_tty:
+        sys.stdout.write(_CLEAR_SCREEN)
+    remaining = len(db.list_pending(target_dir))
+    print(
+        f"[review] Done: {stats['approved']} renamed, {stats['redone']} rejected for redo, "
+        f"{stats['kept']} kept ({stats['pinned']} pinned), {stats['skipped']} skipped, {remaining} still pending."
+    )
+    if stats["redone"] > 0:
+        print(f"[review] Run 'meme-namer rename {target_dir}' to re-analyze the {stats['redone']} rejected file(s).")
+    return stats["approved"]
