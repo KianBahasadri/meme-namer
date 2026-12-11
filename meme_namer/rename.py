@@ -13,7 +13,6 @@ import sys
 import termios
 import textwrap
 import threading
-import time
 import tty
 from pathlib import Path
 from typing import Any
@@ -27,6 +26,7 @@ from . import (
     RE_WHITESPACE,
     STOP_EVENT,
     TARGET_STEM_BYTES,
+    ProgressBar,
     get_ffmpeg_threads,
     get_tmp_dir,
 )
@@ -614,34 +614,42 @@ def run_rename(
         violators: list[_RenameJob] = []
         audit_errors = 0
         audit_lock = threading.Lock()
-        audited = 0
 
-        def _audit_chunk(chunk: list[_RenameJob]) -> None:
-            nonlocal audit_errors, audited
-            if STOP_EVENT.is_set():
-                return
-            candidates = [(x[0], x[4]) for x in chunk]
-            try:
-                verdicts = audit_filenames_with_agy(candidates, target_dir, model, effort)
-            except Exception as exc:
+        with ProgressBar(len(to_process), label="audit") as audit_bar:
+            def _audit_chunk(chunk: list[_RenameJob]) -> None:
+                nonlocal audit_errors
+                if STOP_EVENT.is_set():
+                    return
+                candidates = [(x[0], x[4]) for x in chunk]
+                try:
+                    verdicts = audit_filenames_with_agy(candidates, target_dir, model, effort)
+                except Exception as exc:
+                    with audit_lock:
+                        audit_errors += len(chunk)
+                    audit_bar.advance(
+                        len(chunk),
+                        message=f"  [!] Filename audit batch failed: {exc}",
+                        stream=sys.stderr,
+                    )
+                    return
                 with audit_lock:
-                    audit_errors += len(chunk)
-                    print(f"  [!] Filename audit batch failed: {exc}", file=sys.stderr)
-                return
-            with audit_lock:
-                for entry in chunk:
-                    audited += 1
-                    p, _, _, bucket, audit_name = entry
-                    violates, reason = verdicts.get(p, (False, ""))
-                    if violates:
-                        violators.append(entry)
-                        tag = "PENDING" if bucket == "pending_approval" else "RENAMED"
-                        print(f"  VIOLATION [{audited}/{len(to_process)} | {tag}] {audit_name}\n      why: {reason}")
+                    for entry in chunk:
+                        p, _, _, bucket, audit_name = entry
+                        violates, reason = verdicts.get(p, (False, ""))
+                        if violates:
+                            violators.append(entry)
+                            tag = "PENDING" if bucket == "pending_approval" else "RENAMED"
+                            audit_bar.advance(
+                                1,
+                                message=f"  VIOLATION [{tag}] {audit_name}\n      why: {reason}",
+                            )
+                        else:
+                            audit_bar.advance(1)
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-            futs = [ex.submit(_audit_chunk, c) for c in audit_chunks]
-            for f in concurrent.futures.as_completed(futs):
-                f.result()
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+                futs = [ex.submit(_audit_chunk, c) for c in audit_chunks]
+                for f in concurrent.futures.as_completed(futs):
+                    f.result()
 
         v_ren = sum(1 for x in violators if x[3] == "renamed")
         v_pend = sum(1 for x in violators if x[3] == "pending_approval")
@@ -668,122 +676,112 @@ def run_rename(
     auto_renamed = 0
     queued_approval = 0
     errors = 0
-    processed = 0
     lock = threading.Lock()
-    start_ts = time.time()
 
-    def _handle_result(
-        p: Path,
-        sha: str,
-        bucket: str,
-        analysis: dict[str, Any],
-    ) -> None:
-        nonlocal auto_renamed, queued_approval, processed
-        kind = "human" if analysis.get("is_human_filename") else "scraped"
-        proposed = build_searchable_filename(analysis, p.suffix.lower())
-        st = p.stat()
+    with ProgressBar(len(to_process), label="rename") as bar:
+        def _handle_result(
+            p: Path,
+            sha: str,
+            bucket: str,
+            analysis: dict[str, Any],
+        ) -> None:
+            nonlocal auto_renamed, queued_approval
+            kind = "human" if analysis.get("is_human_filename") else "scraped"
+            proposed = build_searchable_filename(analysis, p.suffix.lower())
+            st = p.stat()
 
-        rec = {
-            "sha256": sha,
-            "original_path": str(p),
-            "current_path": str(p),
-            "dir_path": str(p.parent),
-            "file_size": st.st_size,
-            "mtime": st.st_mtime,
-            "name_kind": kind,
-            "status": "pending_approval",
-            "model": model,
-            "effort": effort,
-            "exact_text": str(analysis.get("exact_text") or ""),
-            "audio_transcript": str(analysis.get("audio_transcript") or ""),
-            "audio_keywords": str(analysis.get("audio_keywords") or ""),
-            "characters": ", ".join(str(x) for x in (analysis.get("characters") or [])),
-            "setting": str(analysis.get("setting") or ""),
-            "joke_or_template": str(analysis.get("joke_or_template") or ""),
-            "keywords": ", ".join(str(x) for x in (analysis.get("keywords") or [])),
-            "proposed_name": proposed,
-        }
+            rec = {
+                "sha256": sha,
+                "original_path": str(p),
+                "current_path": str(p),
+                "dir_path": str(p.parent),
+                "file_size": st.st_size,
+                "mtime": st.st_mtime,
+                "name_kind": kind,
+                "status": "pending_approval",
+                "model": model,
+                "effort": effort,
+                "exact_text": str(analysis.get("exact_text") or ""),
+                "audio_transcript": str(analysis.get("audio_transcript") or ""),
+                "audio_keywords": str(analysis.get("audio_keywords") or ""),
+                "characters": ", ".join(str(x) for x in (analysis.get("characters") or [])),
+                "setting": str(analysis.get("setting") or ""),
+                "joke_or_template": str(analysis.get("joke_or_template") or ""),
+                "keywords": ", ".join(str(x) for x in (analysis.get("keywords") or [])),
+                "proposed_name": proposed,
+            }
 
-        # Apply directly on disk if: already renamed (reanalyze), model says non-human filename, or --auto-approve-all.
-        should_apply = (bucket == "renamed") or (kind == "scraped") or auto_approve_all
-        if should_apply:
-            action_label = "REANALYZE" if bucket == "renamed" else "AUTO"
-            history_action = "reanalyze_rename" if bucket == "renamed" else "auto_rename"
-            if dry_run:
+            # Apply directly on disk if: already renamed (reanalyze), model says non-human filename, or --auto-approve-all.
+            should_apply = (bucket == "renamed") or (kind == "scraped") or auto_approve_all
+            if should_apply:
+                action_label = "REANALYZE" if bucket == "renamed" else "AUTO"
+                history_action = "reanalyze_rename" if bucket == "renamed" else "auto_rename"
+                if dry_run:
+                    with lock:
+                        auto_renamed += 1
+                    bar.advance(1, message=f"  DRY-RUN {action_label:9s} {p.name}\n      -> {proposed}")
+                    return
                 with lock:
-                    processed += 1
+                    dest = p if p.name == proposed else unique_target_path(p.with_name(proposed), sha256_hint=sha)
+                    if dest != p:
+                        p.rename(dest)
+                        db.record_history(sha, p, dest, history_action)
+                    rec["current_path"] = str(dest)
+                    rec["status"] = "renamed"
+                    db.upsert_file(rec)
                     auto_renamed += 1
-                    print(f"  [{processed}/{len(to_process)}] DRY-RUN {action_label:9s} {p.name}\n      -> {proposed}")
-                return
-            with lock:
-                dest = p if p.name == proposed else unique_target_path(p.with_name(proposed), sha256_hint=sha)
-                if dest != p:
-                    p.rename(dest)
-                    db.record_history(sha, p, dest, history_action)
-                rec["current_path"] = str(dest)
-                rec["status"] = "renamed"
-                db.upsert_file(rec)
-                processed += 1
-                auto_renamed += 1
-                elapsed = max(time.time() - start_ts, 0.1)
-                rate = processed / elapsed
-                eta = (len(to_process) - processed) / rate if rate > 0 else 0
-                print(
-                    f"  [{processed}/{len(to_process)} | ETA {eta/60:.1f}m] {action_label:9s} {p.name}\n"
-                    f"      -> {dest.name}"
-                )
-        else:
-            if not dry_run:
-                db.upsert_file(rec)
-            with lock:
-                processed += 1
-                queued_approval += 1
+                bar.advance(1, message=f"  {action_label:9s} {p.name}\n      -> {dest.name}")
+            else:
+                if not dry_run:
+                    db.upsert_file(rec)
+                with lock:
+                    queued_approval += 1
                 if bucket == "pending_approval":
                     tag = "DRY-RUN REFRESH" if dry_run else "REFRESH REVIEW "
                 else:
                     tag = "DRY-RUN REVIEW " if dry_run else "QUEUED REVIEW  "
-                print(f"  [{processed}/{len(to_process)}] {tag} {p.name}\n      ?> {proposed}")
+                bar.advance(1, message=f"  {tag} {p.name}\n      ?> {proposed}")
 
-    def _process_batch(batch: list[_RenameJob]) -> None:
-        nonlocal errors
-        if STOP_EVENT.is_set():
-            return
-        agy_input = [(p, orig_name) for p, _, orig_name, _, _ in batch]
-        results: dict[Path, dict[str, Any]] = {}
-        try:
-            results = analyze_batch_with_agy(agy_input, target_dir, model, effort)
-        except Exception as exc:
-            print(f"  [!] Batch call failed ({len(batch)} files): {exc}", file=sys.stderr)
-
-        for p, sha, orig_name, bucket, _ in batch:
+        def _process_batch(batch: list[_RenameJob]) -> None:
+            nonlocal errors
             if STOP_EVENT.is_set():
                 return
-            if p not in results:
-                try:
-                    single = analyze_batch_with_agy([(p, orig_name)], target_dir, model, effort)
-                    if p in single:
-                        results[p] = single[p]
-                except Exception as exc:
-                    with lock:
-                        errors += 1
-                        print(f"  [!] Failed {p.name}: {exc}", file=sys.stderr)
-                    continue
-            if p in results:
-                try:
-                    _handle_result(p, sha, bucket, results[p])
-                except Exception as exc:
-                    with lock:
-                        errors += 1
-                        print(f"  [!] Rename failed for {p.name}: {exc}", file=sys.stderr)
-            else:
-                with lock:
-                    errors += 1
-                    print(f"  [!] No analysis returned for {p.name}", file=sys.stderr)
+            agy_input = [(p, orig_name) for p, _, orig_name, _, _ in batch]
+            results: dict[Path, dict[str, Any]] = {}
+            try:
+                results = analyze_batch_with_agy(agy_input, target_dir, model, effort)
+            except Exception as exc:
+                bar.log(f"  [!] Batch call failed ({len(batch)} files): {exc}", stream=sys.stderr)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-        futs = [ex.submit(_process_batch, b) for b in batches]
-        for f in concurrent.futures.as_completed(futs):
-            f.result()
+            for p, sha, orig_name, bucket, _ in batch:
+                if STOP_EVENT.is_set():
+                    return
+                if p not in results:
+                    try:
+                        single = analyze_batch_with_agy([(p, orig_name)], target_dir, model, effort)
+                        if p in single:
+                            results[p] = single[p]
+                    except Exception as exc:
+                        with lock:
+                            errors += 1
+                        bar.advance(1, message=f"  [!] Failed {p.name}: {exc}", stream=sys.stderr)
+                        continue
+                if p in results:
+                    try:
+                        _handle_result(p, sha, bucket, results[p])
+                    except Exception as exc:
+                        with lock:
+                            errors += 1
+                        bar.advance(1, message=f"  [!] Rename failed for {p.name}: {exc}", stream=sys.stderr)
+                else:
+                    with lock:
+                        errors += 1
+                    bar.advance(1, message=f"  [!] No analysis returned for {p.name}", stream=sys.stderr)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = [ex.submit(_process_batch, b) for b in batches]
+            for f in concurrent.futures.as_completed(futs):
+                f.result()
 
     total_pending = len(db.list_pending(target_dir)) if not dry_run else (already_pending + queued_approval)
     print(

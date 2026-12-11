@@ -19,6 +19,7 @@ from . import (
     UNIVERSAL_VIDEO_CODECS,
     UNPOPULAR_AUDIO_EXTS,
     UNPOPULAR_IMAGE_EXTS,
+    ProgressBar,
     get_ffmpeg_threads,
 )
 from .cache import CacheDB
@@ -305,11 +306,13 @@ def run_transcode(
             return None
         return (p, plan[0], plan[1], probe, sha)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-        for res in ex.map(_probe_one, files):
-            if res is not None:
-                todo.append(res)
-                counts[res[1]] += 1
+    with ProgressBar(len(files), label="probe") as probe_bar:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            for res in ex.map(_probe_one, files):
+                if res is not None:
+                    todo.append(res)
+                    counts[res[1]] += 1
+                probe_bar.advance(1)
 
     if not todo:
         print("[transcode] All files already use universal playback codecs.")
@@ -331,50 +334,55 @@ def run_transcode(
     bytes_after = 0
     lock = threading.Lock()
 
-    def _run_one(item: tuple[Path, str, str, dict[str, Any], str]) -> None:
-        nonlocal converted, errors, bytes_before, bytes_after
-        if STOP_EVENT.is_set():
-            return
-        p, mode, ext, probe, old_sha = item
-        try:
-            old_size = p.stat().st_size
-            new_path = _execute_transcode(p, mode, ext, probe, opts=opts)
-            new_size = new_path.stat().st_size
-            new_sha = sha256_file(new_path)
-            new_probe = ffprobe_media(new_path)
-            db.put_media_cache(new_path, new_sha, new_probe, [])
-            old_row = db.get_file(old_sha)
-            if old_row and new_sha != old_sha:
-                st = new_path.stat()
-                rec = dict(old_row)
-                rec["sha256"] = new_sha
-                rec["current_path"] = str(new_path)
-                rec["dir_path"] = str(new_path.parent)
-                rec["file_size"] = st.st_size
-                rec["mtime"] = st.st_mtime
-                db.upsert_file(rec)
-                db.delete_file(old_sha)
-            pct = ((new_size - old_size) / max(old_size, 1)) * 100.0
-            with lock:
-                converted += 1
-                bytes_before += old_size
-                bytes_after += new_size
-                print(
-                    f"  [{converted}/{len(todo)}] {mode}: {p.name} -> {new_path.name} "
-                    f"({old_size/1024:.0f}KB -> {new_size/1024:.0f}KB, {pct:+.1f}%)"
-                )
-        except Exception as exc:
-            with lock:
-                errors += 1
-                print(f"  [!] Failed {p.name}: {exc}", file=sys.stderr)
-
     if opts.encoder == "nvenc" and workers > 3:
         print(f"[transcode] Capping NVENC concurrent sessions from {workers} to 3 (consumer GPU session limit).")
         max_enc_workers = 3
     else:
         max_enc_workers = max(1, workers)
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_enc_workers) as ex:
-        list(ex.map(_run_one, todo))
+
+    with ProgressBar(len(todo), label="transcode") as bar:
+        def _run_one(item: tuple[Path, str, str, dict[str, Any], str]) -> None:
+            nonlocal converted, errors, bytes_before, bytes_after
+            if STOP_EVENT.is_set():
+                return
+            p, mode, ext, probe, old_sha = item
+            try:
+                old_size = p.stat().st_size
+                new_path = _execute_transcode(p, mode, ext, probe, opts=opts)
+                new_size = new_path.stat().st_size
+                new_sha = sha256_file(new_path)
+                new_probe = ffprobe_media(new_path)
+                db.put_media_cache(new_path, new_sha, new_probe, [])
+                old_row = db.get_file(old_sha)
+                if old_row and new_sha != old_sha:
+                    st = new_path.stat()
+                    rec = dict(old_row)
+                    rec["sha256"] = new_sha
+                    rec["current_path"] = str(new_path)
+                    rec["dir_path"] = str(new_path.parent)
+                    rec["file_size"] = st.st_size
+                    rec["mtime"] = st.st_mtime
+                    db.upsert_file(rec)
+                    db.delete_file(old_sha)
+                pct = ((new_size - old_size) / max(old_size, 1)) * 100.0
+                with lock:
+                    converted += 1
+                    bytes_before += old_size
+                    bytes_after += new_size
+                bar.advance(
+                    1,
+                    message=(
+                        f"  {mode}: {p.name} -> {new_path.name} "
+                        f"({old_size/1024:.0f}KB -> {new_size/1024:.0f}KB, {pct:+.1f}%)"
+                    ),
+                )
+            except Exception as exc:
+                with lock:
+                    errors += 1
+                bar.advance(1, message=f"  [!] Failed {p.name}: {exc}", stream=sys.stderr)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_enc_workers) as ex:
+            list(ex.map(_run_one, todo))
 
     delta_pct = ((bytes_after - bytes_before) / max(bytes_before, 1)) * 100.0 if bytes_before else 0.0
     print(

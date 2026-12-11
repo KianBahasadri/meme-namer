@@ -27,6 +27,7 @@ from . import (
     DUPLICATES_DIRNAME,
     RE_BRACKET_ID,
     STOP_EVENT,
+    ProgressBar,
     get_tmp_dir,
 )
 from .cache import CacheDB
@@ -652,47 +653,52 @@ def run_dedupe(
         recent_other_dts: collections.deque[float] = collections.deque(maxlen=40)
         recent_completions: collections.deque[float] = collections.deque()
         try:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
-                futs = [ex.submit(_work, job) for job in to_fingerprint]
-                for fut in concurrent.futures.as_completed(futs):
-                    if STOP_EVENT.is_set():
-                        for f in futs:
-                            f.cancel()
-                        break
-                    it, cache_row, mclass, worker_dt = fut.result()
-                    done += 1
-                    now = time.perf_counter()
-                    recent_completions.append(now)
-                    if mclass == "video":
-                        rem_videos = max(0, rem_videos - 1)
-                        if worker_dt > 0:
-                            recent_video_dts.append(worker_dt)
-                    else:
-                        rem_other = max(0, rem_other - 1)
-                        if worker_dt > 0:
-                            recent_other_dts.append(worker_dt)
-                    if it is not None and cache_row is not None:
-                        items.append(it)
-                        pending_cache_rows.append(cache_row)
-                        if len(pending_cache_rows) >= 64:
-                            db.put_media_cache_batch(pending_cache_rows)
-                            pending_cache_rows.clear()
-                    if done == todo_count or done % 100 == 0 or (now - last_log) >= 2.0:
-                        cutoff = now - 10.0
-                        while recent_completions and recent_completions[0] < cutoff:
-                            recent_completions.popleft()
-                        window = min(now - start_ts, 10.0)
-                        rate = len(recent_completions) / max(window, 0.05)
+            with ProgressBar(todo_count, label="fingerprint") as fp_bar:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
+                    futs = [ex.submit(_work, job) for job in to_fingerprint]
+                    for fut in concurrent.futures.as_completed(futs):
+                        if STOP_EVENT.is_set():
+                            for f in futs:
+                                f.cancel()
+                            break
+                        it, cache_row, mclass, worker_dt = fut.result()
+                        done += 1
+                        now = time.perf_counter()
+                        recent_completions.append(now)
+                        if mclass == "video":
+                            rem_videos = max(0, rem_videos - 1)
+                            if worker_dt > 0:
+                                recent_video_dts.append(worker_dt)
+                        else:
+                            rem_other = max(0, rem_other - 1)
+                            if worker_dt > 0:
+                                recent_other_dts.append(worker_dt)
+                        if it is not None and cache_row is not None:
+                            items.append(it)
+                            pending_cache_rows.append(cache_row)
+                            if len(pending_cache_rows) >= 64:
+                                db.put_media_cache_batch(pending_cache_rows)
+                                pending_cache_rows.clear()
                         avg_vid = (sum(recent_video_dts) / len(recent_video_dts)) if recent_video_dts else 1.0
                         avg_oth = (sum(recent_other_dts) / len(recent_other_dts)) if recent_other_dts else 0.06
                         rem_total = rem_videos + rem_other
                         eff_workers = max(1, min(max_workers, rem_total))
                         eta = (rem_videos * avg_vid + rem_other * avg_oth) / eff_workers if rem_total else 0.0
-                        print(
-                            f"  fingerprinted {done}/{todo_count} ({rate:.1f}/s, ETA {eta:.0f}s)",
-                            file=sys.stderr,
-                        )
-                        last_log = now
+                        if not fp_bar.is_tty and (done == todo_count or done % 100 == 0 or (now - last_log) >= 2.0):
+                            cutoff = now - 10.0
+                            while recent_completions and recent_completions[0] < cutoff:
+                                recent_completions.popleft()
+                            window = min(now - start_ts, 10.0)
+                            rate = len(recent_completions) / max(window, 0.05)
+                            fp_bar.advance(
+                                1,
+                                message=f"  fingerprinted {done}/{todo_count} ({rate:.1f}/s, ETA {eta:.0f}s)",
+                                stream=sys.stderr,
+                                eta_override=eta,
+                            )
+                            last_log = now
+                        else:
+                            fp_bar.advance(1, eta_override=eta)
         finally:
             if pending_cache_rows:
                 db.put_media_cache_batch(pending_cache_rows)
@@ -757,26 +763,35 @@ def run_dedupe(
                 except Exception as exc:
                     return (gidx, reason, sha_buckets, gkey, None, str(exc))
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=ai_conc) as ex:
-                futs = [ex.submit(_judge_one, entry) for entry in ai_todo]
-                for fut in concurrent.futures.as_completed(futs):
-                    if STOP_EVENT.is_set():
-                        for f in futs:
-                            f.cancel()
-                        break
-                    gidx, reason, sha_buckets, gkey, dec, err = fut.result()
-                    with judge_lock:
-                        judged += 1
-                        if dec is not None:
-                            db.put_dedupe_decision(gkey, model, effort, dec)
-                            ai_resolved[gidx] = (reason, sha_buckets, dec)
-                            print(f"  visually judged {judged}/{len(ai_todo)} group(s)", file=sys.stderr)
-                        else:
-                            skipped_groups += 1
-                            print(
-                                f"  [!] AI visual judge failed on group {gidx + 1} (skipping safely): {err}",
-                                file=sys.stderr,
-                            )
+            with ProgressBar(len(ai_todo), label="judge") as judge_bar:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=ai_conc) as ex:
+                    futs = [ex.submit(_judge_one, entry) for entry in ai_todo]
+                    for fut in concurrent.futures.as_completed(futs):
+                        if STOP_EVENT.is_set():
+                            for f in futs:
+                                f.cancel()
+                            break
+                        gidx, reason, sha_buckets, gkey, dec, err = fut.result()
+                        with judge_lock:
+                            judged += 1
+                            if dec is not None:
+                                db.put_dedupe_decision(gkey, model, effort, dec)
+                                ai_resolved[gidx] = (reason, sha_buckets, dec)
+                                if not judge_bar.is_tty:
+                                    judge_bar.advance(
+                                        1,
+                                        message=f"  visually judged {judged}/{len(ai_todo)} group(s)",
+                                        stream=sys.stderr,
+                                    )
+                                else:
+                                    judge_bar.advance(1)
+                            else:
+                                skipped_groups += 1
+                                judge_bar.advance(
+                                    1,
+                                    message=f"  [!] AI visual judge failed on group {gidx + 1} (skipping safely): {err}",
+                                    stream=sys.stderr,
+                                )
 
     if STOP_EVENT.is_set():
         print("[dedupe] Interrupted — saved completed AI verdicts to cache.")

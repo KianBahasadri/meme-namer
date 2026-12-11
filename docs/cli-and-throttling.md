@@ -44,8 +44,10 @@ Default worker resolution in `main()`:
   - `DEFAULT_WORKERS = 4` for `rename`, `transcode`, and `dedupe` AI-judging concurrency.
   - `DEFAULT_DEDUPE_WORKERS = min(os.cpu_count() or 4, 32)` for `dedupe` fingerprinting (both standalone `dedupe` and the dedupe stage of `run`).
 
-## Signal Handling
+## Signal Handling & Bottom Progress Bar
 
 `install_signal_handlers()` hooks `SIGINT` and `SIGTERM`:
 - First signal sets the shared `STOP_EVENT` (`threading.Event`) and lets in-flight tasks finish and flush cache writes before exiting cleanly.
 - Second signal exits immediately with code `130`.
+
+`ProgressBar` (in `meme_namer/__init__.py`) renders a thread-safe, width-clamped bottom-pinned progress bar on TTYs (`label [███░░░] pct% | done · left | ETA ...`) across `rename`, `audit`, `transcode`, `probe`, `fingerprint`, and `judge` stages. Scrolling status lines (`AUTO`, `QUEUED REVIEW`, `REANALYZE`, `VIOLATION`, transcode lines, and stderr errors) print cleanly above the bar without repeating `[done/total]` prefixes; on non-TTY streams it omits ANSI cursor control codes.
