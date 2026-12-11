@@ -5,7 +5,11 @@ Multimodal meme analysis, filename construction, and interactive approval live i
 ## Multimodal Analysis via `agy`
 
 - Defaults: `DEFAULT_MODEL = "gemini-4-neon-low"`, `DEFAULT_EFFORT = "low"`, `DEFAULT_BATCH_SIZE = 4`, `AGY_TIMEOUT_SECONDS = 240`.
-- `run_rename()` skips files whose SHA-256 already exists in `files` with status `renamed`, `kept`, or `pending_approval` (syncing `current_path` if moved externally) and stops after `--limit N` uncached files if set. Passing `--reanalyze-pending` instead re-analyzes only existing `pending_approval` files with the current prompt/model.
+- `run_rename()` skips files whose SHA-256 already exists in `files` with status `renamed`, `kept`, or `pending_approval` (syncing `current_path` if moved externally) and stops after `--limit N` uncached files if set.
+  - `--reanalyze-pending` instead re-analyzes only existing `pending_approval` files with the current prompt/model.
+  - `--reanalyze-done {filename,full}` targets existing `renamed` files (mutually exclusive with `--reanalyze-pending`), applies updated renames directly (logged as `reanalyze_rename` in `rename_history`), and uses the original pre-rename `original_path` stem as the hint when `name_kind == "human"`:
+    - `filename`: fast text-only `audit_filenames_with_agy()` pass in batches of 25 (`AUDIT_BATCH_SIZE`, `AGY_AUDIT_SCHEMA`) to flag filenames violating current naming rules, then runs full multimodal re-analysis only on flagged violators (`--dry-run` stops after reporting violations).
+    - `full`: runs full multimodal re-analysis on every `renamed` file from scratch and applies the new names.
 - **Batching (`_chunk_batches`)**: small files are grouped into batches of `--batch-size`; videos > 5 MiB run solo (batch size 1). Batches execute across `workers` threads.
 - **Previews (`_make_agy_preview`)**: generated in `<cache_dir>/tmp` only when `size > 15 MiB` (`AGY_DIRECT_MAX_BYTES`) or suffix is not in `AGY_NATIVE_EXTS` (`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.mp4`, `.mp3`, `.wav`, `.pdf`):
   - Video: up to 120s, max 480px wide, 2 fps, `libx264` CRF 30 `veryfast`, 64k mono AAC @ 22050 Hz (`.mp4`, `timeout=120`).

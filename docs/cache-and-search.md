@@ -19,7 +19,7 @@ Tables (`SCHEMA_SQL`):
 3. **`media_cache`** (`path PRIMARY KEY`): caches `file_size`, `mtime`, `sha256`, `probe_json`, `dhash_json`. Invalidated automatically when `file_size` differs or `abs(mtime - current_mtime) >= 0.01`.
    - `load_media_cache_for_dir(target_dir, recursive)` bulk-loads a directory in a single indexed B-tree range query (`path >= '<dir>/' AND path < '<dir>0'`), avoiding SQL `LIKE` wildcard issues and per-file locking.
    - `put_media_cache_batch(rows)` writes upserts in a single `executemany` transaction.
-4. **`rename_history`** (`id AUTOINCREMENT`): `sha256`, `old_path`, `new_path`, `action` (`auto_rename`, `approved_rename`, `edited_rename`, `quarantine_dupe`, `adopt_dupe_name`), `created_at`.
+4. **`rename_history`** (`id AUTOINCREMENT`): `sha256`, `old_path`, `new_path`, `action` (`auto_rename`, `approved_rename`, `edited_rename`, `reanalyze_rename`, `quarantine_dupe`, `adopt_dupe_name`), `created_at`.
 5. **`dedupe_decisions`** (`group_key PRIMARY KEY`): `model`, `effort`, `decision_json`, `created_at` (see [deduplication.md](deduplication.md)).
 
 ## `search`, `status`, and `undo`

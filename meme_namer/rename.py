@@ -175,19 +175,122 @@ def _make_agy_preview(path: Path) -> Path | None:
     return None
 
 
+AGY_AUDIT_SCHEMA = json.dumps(
+    {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "violates": {
+                            "type": "boolean",
+                            "description": "True if this filename violates the naming rules and should be re-analyzed.",
+                        },
+                        "reason": {
+                            "type": "string",
+                            "description": "Concise explanation of the rule violation (empty string if violates is false).",
+                        },
+                    },
+                    "required": ["path", "violates", "reason"],
+                },
+            }
+        },
+        "required": ["items"],
+    },
+    separators=(",", ":"),
+)
+
+AUDIT_BATCH_SIZE = 25
+
+
+def audit_filenames_with_agy(
+    paths: list[Path],
+    target_dir: Path,
+    model: str,
+    effort: str,
+) -> dict[Path, tuple[bool, str]]:
+    """Fast text-only agy pass judging whether finished filenames violate current naming rules."""
+    path_map = {str(p): p for p in paths}
+    lines = [f"- {p}" for p in paths]
+    prompt = (
+        "Audit ONLY the filename text of each path listed below against the meme-naming rules. "
+        "Do NOT call read_file, do NOT inspect any files, and do NOT run commands.\n\n"
+        "Mark `violates: true` if a filename clearly contains disallowed noise:\n"
+        "1. Copyright/fair-use disclaimers ('I do not own...', 'All rights reserved'), restoration/uploader credits, "
+        "video watermarks, 'Like/Share/Subscribe', phone status bars (carrier/time/battery like 'T-Mobile 4 16 PM 4%'), "
+        "or generic UI chrome ('Follow', 'Reply to...').\n"
+        "2. Random/unknown social media usernames or @handles, post dates/timestamps ('Jun 5', '2h'), or engagement counts "
+        "(NOTE: famous public figures, brands, or iconic accounts like Elon Musk, Donald Trump, dril, etc., are ALLOWED).\n"
+        "3. Profile-picture avatar filler or generic user labels ('profile picture', 'Twitter user', 'TikTok user', "
+        "'anime profile picture', or a fictional character clearly pulled only from a poster's pfp).\n"
+        "4. Raw scraper/platform IDs leaked into the title (e.g., 11-char YouTube IDs like 'V4A37PDduls', '92cwKCU8Z5c', or snowflake IDs).\n"
+        "5. Meaningful caption/punchline obviously cut off mid-thought because noise above wasted space.\n\n"
+        "Return an entry for EVERY path below with exact `path`, boolean `violates`, and concise `reason`.\n\n"
+        "Paths:\n" + "\n".join(lines)
+    )
+    cmd = [
+        "agy",
+        "--print", prompt,
+        "--model", model,
+        "--effort", effort,
+        "--mode", "plan",
+        "--output-format", "json",
+        "--json-schema", AGY_AUDIT_SCHEMA,
+    ]
+    r = subprocess.run(
+        cmd,
+        cwd=str(target_dir),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=AGY_TIMEOUT_SECONDS,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"agy exited {r.returncode}: {(r.stderr or r.stdout)[:400]}")
+
+    payload = json.loads(r.stdout)
+    structured = payload.get("structured_output")
+    if not structured and payload.get("response"):
+        structured = json.loads(payload["response"])
+    if not isinstance(structured, dict) or not isinstance(structured.get("items"), list):
+        raise RuntimeError(f"Unexpected agy audit structure: {str(payload)[:300]}")
+
+    out: dict[Path, tuple[bool, str]] = {}
+    for item in structured["items"]:
+        raw_p = str(item.get("path", "")).strip()
+        orig = path_map.get(raw_p)
+        if orig is None:
+            base = Path(raw_p).name
+            for k, v in path_map.items():
+                if Path(k).name == base:
+                    orig = v
+                    break
+        if orig is not None:
+            out[orig] = (bool(item.get("violates")), str(item.get("reason") or "").strip())
+    return out
+
+
 def analyze_batch_with_agy(
-    batch: list[tuple[Path, str]],
+    batch: list[tuple[Path, str, str | None]] | list[tuple[Path, str]],
     target_dir: Path,
     model: str,
     effort: str,
 ) -> dict[Path, dict[str, Any]]:
-    """Invoke headless `agy --print --mode plan --json-schema` on a batch of (path, name_kind)."""
+    """Invoke headless `agy --print --mode plan --json-schema` on a batch of (path, name_kind[, hint_stem])."""
     previews: dict[Path, Path] = {}
     read_map: dict[str, Path] = {}
     lines: list[str] = []
 
     try:
-        for orig_path, name_kind in batch:
+        for entry in batch:
+            if len(entry) == 3:
+                orig_path, name_kind, hint_stem = entry
+            else:
+                orig_path, name_kind = entry
+                hint_stem = orig_path.stem if name_kind == "human" else None
             preview = _make_agy_preview(orig_path)
             inspect_path = preview if preview else orig_path
             if preview:
@@ -195,8 +298,8 @@ def analyze_batch_with_agy(
             read_map[str(inspect_path)] = orig_path
             read_map[str(orig_path)] = orig_path
             hint = ""
-            if name_kind == "human":
-                clean_hint = RE_BRACKET_ID.sub("", orig_path.stem).strip()
+            if name_kind == "human" and hint_stem:
+                clean_hint = RE_BRACKET_ID.sub("", hint_stem).strip()
                 if clean_hint:
                     hint = f" (existing human filename hint: {clean_hint!r} — preserve useful context/terms from it)"
             lines.append(f"- {inspect_path}{hint}")
@@ -384,10 +487,10 @@ def build_searchable_filename(
     return f"{stem}{ext}"
 
 
-def _chunk_batches(items: list[tuple[Path, str, str]], batch_size: int) -> list[list[tuple[Path, str, str]]]:
+def _chunk_batches(items: list[tuple[Path, str, str, str | None]], batch_size: int) -> list[list[tuple[Path, str, str, str | None]]]:
     """Group small files into batches; keep large videos (>5MB) in single-file batches."""
-    small: list[tuple[Path, str, str]] = []
-    large: list[tuple[Path, str, str]] = []
+    small: list[tuple[Path, str, str, str | None]] = []
+    large: list[tuple[Path, str, str, str | None]] = []
     for it in items:
         p = it[0]
         try:
@@ -399,7 +502,7 @@ def _chunk_batches(items: list[tuple[Path, str, str]], batch_size: int) -> list[
         else:
             small.append(it)
 
-    batches: list[list[tuple[Path, str, str]]] = []
+    batches: list[list[tuple[Path, str, str, str | None]]] = []
     bs = max(1, batch_size)
     for i in range(0, len(small), bs):
         batches.append(small[i : i + bs])
@@ -421,14 +524,21 @@ def run_rename(
     auto_approve_all: bool,
     limit: int | None,
     reanalyze_pending: bool = False,
+    reanalyze_done: str | None = None,
 ) -> tuple[int, int, int]:
-    """Analyze uncached files with agy, auto-rename scraped files, queue human-named files."""
+    """Analyze uncached files with agy, auto-rename scraped files, queue human-named files.
+
+    reanalyze_done modes (targeting status='renamed' files only):
+      - 'filename': fast text-only rule audit of current filenames, then full re-analysis + rename on violators only.
+      - 'full': full multimodal re-analysis + rename on every finished file from scratch.
+    """
     files = discover_files(target_dir, recursive, patterns)
     if not files:
         print("No eligible media files found.")
         return (0, 0, 0)
 
-    to_process: list[tuple[Path, str, str]] = []
+    # (path, sha256, name_kind, hint_stem)
+    to_process: list[tuple[Path, str, str, str | None]] = []
     already_done = 0
     already_pending = 0
 
@@ -443,27 +553,88 @@ def run_rename(
             if st in {"renamed", "kept"}:
                 if existing["current_path"] != str(p):
                     db.update_status_and_path(sha, st, p)
+                if reanalyze_done and st == "renamed":
+                    orig_kind = existing["name_kind"] or "scraped"
+                    orig_hint = Path(existing["original_path"]).stem if orig_kind == "human" else None
+                    to_process.append((p, sha, orig_kind, orig_hint))
+                    if limit is not None and len(to_process) >= limit:
+                        break
+                    continue
                 already_done += 1
                 continue
             if st == "pending_approval":
                 if existing["current_path"] != str(p):
                     db.update_status_and_path(sha, st, p)
                 if reanalyze_pending:
-                    to_process.append((p, sha, existing["name_kind"] or classify_filename(p.name)))
+                    kind = existing["name_kind"] or classify_filename(p.name)
+                    hint = p.stem if kind == "human" else None
+                    to_process.append((p, sha, kind, hint))
                     if limit is not None and len(to_process) >= limit:
                         break
                     continue
                 already_pending += 1
                 continue
-        if reanalyze_pending:
+        if reanalyze_pending or reanalyze_done:
             continue
         kind = classify_filename(p.name)
-        to_process.append((p, sha, kind))
+        to_process.append((p, sha, kind, p.stem if kind == "human" else None))
         if limit is not None and len(to_process) >= limit:
             break
 
+    if reanalyze_done == "filename":
+        print(
+            f"[rename] Auditing {len(to_process)} finished filename(s) against naming rules "
+            f"(filename-only, {model}/{effort})..."
+        )
+        if not to_process:
+            return (0, already_pending, 0)
+
+        audit_chunks = [to_process[i : i + AUDIT_BATCH_SIZE] for i in range(0, len(to_process), AUDIT_BATCH_SIZE)]
+        violators: list[tuple[Path, str, str, str | None]] = []
+        audit_errors = 0
+        audit_lock = threading.Lock()
+        audited = 0
+
+        def _audit_chunk(chunk: list[tuple[Path, str, str, str | None]]) -> None:
+            nonlocal audit_errors, audited
+            if STOP_EVENT.is_set():
+                return
+            paths = [x[0] for x in chunk]
+            try:
+                verdicts = audit_filenames_with_agy(paths, target_dir, model, effort)
+            except Exception as exc:
+                with audit_lock:
+                    audit_errors += len(chunk)
+                    print(f"  [!] Filename audit batch failed: {exc}", file=sys.stderr)
+                return
+            with audit_lock:
+                for entry in chunk:
+                    audited += 1
+                    p = entry[0]
+                    violates, reason = verdicts.get(p, (False, ""))
+                    if violates:
+                        violators.append(entry)
+                        print(f"  VIOLATION [{audited}/{len(to_process)}] {p.name}\n      why: {reason}")
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            futs = [ex.submit(_audit_chunk, c) for c in audit_chunks]
+            for f in concurrent.futures.as_completed(futs):
+                f.result()
+
+        print(
+            f"[rename] Filename audit complete: {len(violators)}/{len(to_process)} violated rules "
+            f"({audit_errors} audit errors)."
+        )
+        if not violators:
+            return (0, already_pending, audit_errors)
+        if dry_run:
+            print(f"[rename] Dry-run only — {len(violators)} file(s) would be re-analyzed and renamed.")
+            return (0, already_pending, audit_errors)
+        to_process = violators
+
+    mode_tag = f" [reanalyze-done:{reanalyze_done}]" if reanalyze_done else (" [reanalyze-pending]" if reanalyze_pending else "")
     print(
-        f"[rename] {len(files)} eligible | {already_done} already processed | "
+        f"[rename]{mode_tag} {len(files)} eligible | {already_done} already processed | "
         f"{already_pending} pending approval | {len(to_process)} to analyze with {model} ({effort})"
     )
     if not to_process:
@@ -477,9 +648,9 @@ def run_rename(
     lock = threading.Lock()
     start_ts = time.time()
 
-    def _handle_result(p: Path, sha: str, kind: str, analysis: dict[str, Any]) -> None:
+    def _handle_result(p: Path, sha: str, kind: str, hint_stem: str | None, analysis: dict[str, Any]) -> None:
         nonlocal auto_renamed, queued_approval, processed
-        existing_hint = p.stem if kind == "human" else None
+        existing_hint = hint_stem if kind == "human" else None
         proposed = build_searchable_filename(analysis, p.suffix.lower(), existing_human_stem=existing_hint)
         st = p.stat()
 
@@ -504,19 +675,21 @@ def run_rename(
             "proposed_name": proposed,
         }
 
-        should_auto = (kind == "scraped") or auto_approve_all
+        should_auto = (kind == "scraped") or auto_approve_all or bool(reanalyze_done)
         if should_auto:
+            action_label = "REANALYZE" if reanalyze_done else "AUTO"
+            history_action = "reanalyze_rename" if reanalyze_done else "auto_rename"
             if dry_run:
                 with lock:
                     processed += 1
                     auto_renamed += 1
-                    print(f"  [{processed}/{len(to_process)}] DRY-RUN AUTO   {p.name}\n      -> {proposed}")
+                    print(f"  [{processed}/{len(to_process)}] DRY-RUN {action_label:9s} {p.name}\n      -> {proposed}")
                 return
             with lock:
-                dest = unique_target_path(p.with_name(proposed), sha256_hint=sha)
+                dest = p if p.name == proposed else unique_target_path(p.with_name(proposed), sha256_hint=sha)
                 if dest != p:
                     p.rename(dest)
-                    db.record_history(sha, p, dest, "auto_rename")
+                    db.record_history(sha, p, dest, history_action)
                 rec["current_path"] = str(dest)
                 rec["status"] = "renamed"
                 db.upsert_file(rec)
@@ -526,7 +699,7 @@ def run_rename(
                 rate = processed / elapsed
                 eta = (len(to_process) - processed) / rate if rate > 0 else 0
                 print(
-                    f"  [{processed}/{len(to_process)} | ETA {eta/60:.1f}m] AUTO   {p.name}\n"
+                    f"  [{processed}/{len(to_process)} | ETA {eta/60:.1f}m] {action_label:9s} {p.name}\n"
                     f"      -> {dest.name}"
                 )
         else:
@@ -538,23 +711,23 @@ def run_rename(
                 tag = "DRY-RUN REVIEW" if dry_run else "QUEUED REVIEW "
                 print(f"  [{processed}/{len(to_process)}] {tag} {p.name}\n      ?> {proposed}")
 
-    def _process_batch(batch: list[tuple[Path, str, str]]) -> None:
+    def _process_batch(batch: list[tuple[Path, str, str, str | None]]) -> None:
         nonlocal errors
         if STOP_EVENT.is_set():
             return
-        agy_input = [(p, kind) for p, _, kind in batch]
+        agy_input = [(p, kind, hint) for p, _, kind, hint in batch]
         results: dict[Path, dict[str, Any]] = {}
         try:
             results = analyze_batch_with_agy(agy_input, target_dir, model, effort)
         except Exception as exc:
             print(f"  [!] Batch call failed ({len(batch)} files): {exc}", file=sys.stderr)
 
-        for p, sha, kind in batch:
+        for p, sha, kind, hint in batch:
             if STOP_EVENT.is_set():
                 return
             if p not in results:
                 try:
-                    single = analyze_batch_with_agy([(p, kind)], target_dir, model, effort)
+                    single = analyze_batch_with_agy([(p, kind, hint)], target_dir, model, effort)
                     if p in single:
                         results[p] = single[p]
                 except Exception as exc:
@@ -564,7 +737,7 @@ def run_rename(
                     continue
             if p in results:
                 try:
-                    _handle_result(p, sha, kind, results[p])
+                    _handle_result(p, sha, kind, hint, results[p])
                 except Exception as exc:
                     with lock:
                         errors += 1

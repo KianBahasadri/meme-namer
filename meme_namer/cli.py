@@ -204,6 +204,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("--no-review", action="store_true")
     p_ren.add_argument("--auto-approve-all", action="store_true")
     p_ren.add_argument("--reanalyze-pending", action="store_true", help="Re-run AI analysis on existing pending_approval files only")
+    p_ren.add_argument(
+        "--reanalyze-done",
+        choices=["filename", "full"],
+        default=None,
+        help="Re-analyze already-renamed files: 'filename' audits names against rules first and re-analyzes violators only; 'full' re-analyzes every finished file from scratch and applies renames",
+    )
     p_ren.add_argument("--limit", type=int, default=None)
 
     # transcode only
@@ -362,6 +368,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "rename":
+            if args.reanalyze_pending and args.reanalyze_done:
+                parser.error("--reanalyze-pending and --reanalyze-done cannot be combined")
             require_binaries("agy", "ffmpeg", "ffprobe")
             _, pending, _ = run_rename(
                 target_dir, db, args.recursive, patterns,
@@ -370,8 +378,9 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run, auto_approve_all=args.auto_approve_all,
                 limit=args.limit,
                 reanalyze_pending=args.reanalyze_pending,
+                reanalyze_done=args.reanalyze_done,
             )
-            if not args.dry_run and not args.no_review and pending > 0 and sys.stdin.isatty() and not STOP_EVENT.is_set():
+            if not args.dry_run and not args.no_review and not args.reanalyze_done and pending > 0 and sys.stdin.isatty() and not STOP_EVENT.is_set():
                 print()
                 run_review(target_dir, db)
             return 0
