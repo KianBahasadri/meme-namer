@@ -16,36 +16,22 @@ from . import (
     IGNORE_FILENAME,
     IMAGE_EXTS,
     MAX_FILENAME_BYTES,
-    RE_BRACKET_ID,
     RE_ILLEGAL_CHARS,
     RE_WHITESPACE,
     SUPPORTED_EXTS,
     VIDEO_EXTS,
 )
 
-# Regexes for identifying scraped / gibberish / auto-generated filenames
-_RE_SCRAPER_VIDEO_BY = re.compile(
-    r"^(?:(?:video|photo|reel|clip|post|story)\s+by\s+\S+|(?:video|photo|reel|clip|image|audio|snip)\s*\d*)(?:\s*\[[^\]]+\])?$",
+# Minimal offline heuristics for dedupe tie-breaking and `status` estimates
+# (rename itself lets Gemini judge whether a filename is human-written vs scraped/gibberish).
+_RE_SCRAPER_PREFIX = re.compile(
+    r"^(?:(?:video|photo|reel|clip|post|story)\s+by\s+\S+(?:\s*\[[^\]]+\])?|"
+    r"(?:img|vid|pxl|dsc|screenshot|screen[_ -]?recording|signal|received|snapinsta|ssstik|saveinsta|"
+    r"snaptik|redditsave|whatsapp|unknown|undefined|download|image|video|clip|untitled|meme)[\s._\-0-9]*)$",
     re.IGNORECASE,
 )
 _RE_URL_LIKE = re.compile(r"(?:https?[：:]|t\.co[⧸/]|www\.|youtu\.be|instagram\.com|tiktok\.com|redd\.it)", re.IGNORECASE)
-_RE_HEX_OR_UUID = re.compile(r"^[0-9a-f]{8,}$|^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.IGNORECASE)
-_RE_PURE_DIGITS = re.compile(r"^[\d_\-.() ]+$")
-_RE_CAMERA_DEFAULT = re.compile(
-    r"^(?:img|vid|pxl|dsc|dsci|mvimg|rpreplay|screenshot|screen[_ -]?recording|recording|"
-    r"whatsapp[_ -]?(?:image|video)|snapinsta|ssstik|saveinsta|snaptik|tikmate|savett|"
-    r"tiktok|instagram|reddit|twitter|x|yt5s|cobalt|downloader|download|image|video|clip|"
-    r"file|untitled|attachment|media|meme|photo|pic|tmp|temp|trim|copy)"
-    r"(?:[\s_\-.()]*[\da-fA-F_-]+)*$",
-    re.IGNORECASE,
-)
-_RE_REDDIT_SHORT_ID = re.compile(r"^[a-z0-9]{6,14}$")
-_RE_SNOWFLAKE_TRAILER = re.compile(r"\[\d{14,22}\]\s*$")
-_RE_GENERIC_REPOST_ACCOUNT = re.compile(
-    r"^(?:no context memes|chaotic memes|realestmemes|merica memed|philosophy memes|"
-    r"tech bro memes|memes i found|daily dose|shitpostbot|out of context)\b",
-    re.IGNORECASE,
-)
+_RE_HEX_OR_DIGITS = re.compile(r"^[0-9a-f]{8,}$|^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$|^[\d_\-.() ]+$", re.IGNORECASE)
 
 
 def media_class(path: Path) -> str:
@@ -181,55 +167,15 @@ def discover_files(target_dir: Path, recursive: bool, patterns: list[str]) -> li
 
 
 def classify_filename(filename: str) -> str:
-    """Classify filename as 'scraped' (auto-rename) or 'human' (requires approval).
+    """Quick offline estimate ('scraped' vs 'human') for dedupe tie-breaking and `status`.
 
-    Conservative by design: when uncertain, return 'human' so intentional titles
-    are never overwritten without user approval.
+    Authoritative classification during `rename` is performed by Gemini itself.
     """
     stem = Path(filename).stem.strip()
     if not stem:
         return "scraped"
-
-    if _RE_SCRAPER_VIDEO_BY.match(stem):
+    if _RE_SCRAPER_PREFIX.match(stem) or _RE_URL_LIKE.search(stem) or _RE_HEX_OR_DIGITS.match(stem):
         return "scraped"
-    if _RE_URL_LIKE.search(stem):
-        return "scraped"
-
-    compact = re.sub(r"[\s_-]+", "", stem)
-    if _RE_HEX_OR_UUID.match(stem) or _RE_PURE_DIGITS.match(stem):
-        return "scraped"
-    if _RE_CAMERA_DEFAULT.match(stem):
-        return "scraped"
-
-    if " " not in stem and _RE_REDDIT_SHORT_ID.match(stem):
-        digits = sum(c.isdigit() for c in stem)
-        letters = sum(c.isalpha() for c in stem)
-        interspersed = bool(re.search(r"(?:\d[a-z]+\d|[a-z]+\d+[a-z]+|^\d+[a-z]+\d)", stem))
-        if digits >= 2 and letters >= 2 and interspersed:
-            return "scraped"
-        if letters >= 8 and sum(c in "aeiou" for c in stem.lower()) <= 1:
-            return "scraped"
-
-    if _RE_SNOWFLAKE_TRAILER.search(stem):
-        prefix = _RE_SNOWFLAKE_TRAILER.sub("", stem).strip()
-        if _RE_GENERIC_REPOST_ACCOUNT.match(prefix):
-            return "scraped"
-        if " - " in prefix:
-            after_dash = prefix.split(" - ", 1)[1].strip()
-            alpha_words = re.findall(r"[A-Za-z]{2,}", after_dash)
-            if len(alpha_words) <= 3:
-                return "scraped"
-
-    if RE_BRACKET_ID.search(stem) and stem.count("#") >= 3:
-        before_hash = RE_BRACKET_ID.sub("", stem.split("#", 1)[0]).strip()
-        if len(re.findall(r"[A-Za-z]{2,}", before_hash)) <= 3:
-            return "scraped"
-
-    if " " not in stem and len(compact) >= 8:
-        digit_ratio = sum(c.isdigit() for c in compact) / len(compact)
-        if digit_ratio >= 0.45 and len(re.findall(r"[A-Za-z]{4,}", stem)) == 0:
-            return "scraped"
-
     return "human"
 
 

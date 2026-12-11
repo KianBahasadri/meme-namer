@@ -35,15 +35,6 @@ User patterns use gitignore-like `fnmatch` matching evaluated in order (first ma
 
 ## Filename Classification (`classify_filename`)
 
-Returns `"scraped"` (eligible for immediate auto-rename) or `"human"` (queued for interactive approval). Conservative by design: anything ambiguous returns `"human"`.
+During `rename`, Gemini itself judges whether the existing filename is human-written (`is_human_filename`) and extracts only meaningful words (`useful_filename_terms`), avoiding brittle regex heuristics (see [ai-renaming-and-review.md](ai-renaming-and-review.md)).
 
-Triggers for `"scraped"`:
-1. Empty stem.
-2. Explicit scraper titles (`_RE_SCRAPER_VIDEO_BY`: `Video by ...`, `Reel by ...`, `Photo 12`, etc., optional `[id]`).
-3. Embedded URL fragments (`_RE_URL_LIKE`: `http:`, `t.co`, `www.`, `youtu.be`, `instagram.com`, `tiktok.com`, `redd.it`).
-4. Hex hashes (≥8 hex chars), UUIDs, or pure numeric/punctuation stems (`_RE_HEX_OR_UUID`, `_RE_PURE_DIGITS`).
-5. Camera/app/downloader defaults (`_RE_CAMERA_DEFAULT`: `IMG_...`, `VID_...`, `PXL_...`, `Screenshot...`, `WhatsApp Image...`, `snapinsta`, `ssstik`, `cobalt`, `download`, `untitled`, etc.).
-6. Single-token Reddit/Discord/Imgur/TikTok alphanumeric IDs (6–14 lowercase chars with ≥2 digits, ≥2 letters interspersed, or ≥8 letters with ≤1 vowel).
-7. Repost-bot captions with trailing 14–22 digit snowflake `[id]` (`_RE_SNOWFLAKE_TRAILER`) when the account matches `_RE_GENERIC_REPOST_ACCOUNT` or the text after `" - "` has ≤3 alphabetic words.
-8. Hashtag spam (`>= 3` `#` chars) with a bracket `[id]` and ≤3 alphabetic words before the first `#`.
-9. Single opaque token (no spaces, ≥8 chars) with ≥45% digits and no 4+ letter alphabetic word.
+`classify_filename()` in `meme_namer/discovery.py` is kept minimal for offline `dedupe` tie-breaking and `status` estimates, flagging empty stems, explicit scraper/camera/app prefixes (`_RE_SCRAPER_PREFIX`), URLs (`_RE_URL_LIKE`), and pure hex/UUID/numeric stems (`_RE_HEX_OR_DIGITS`) as `"scraped"` and everything else as `"human"`.

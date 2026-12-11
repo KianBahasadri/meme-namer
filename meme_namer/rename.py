@@ -24,7 +24,6 @@ from . import (
     AGY_TIMEOUT_SECONDS,
     IGNORE_FILENAME,
     MAX_FILENAME_BYTES,
-    RE_BRACKET_ID,
     RE_WHITESPACE,
     STOP_EVENT,
     TARGET_STEM_BYTES,
@@ -34,7 +33,6 @@ from . import (
 from .cache import CacheDB
 from .discovery import (
     append_ignore_pattern,
-    classify_filename,
     clean_text,
     discover_files,
     media_class,
@@ -53,6 +51,26 @@ AGY_BATCH_SCHEMA = json.dumps(
                     "type": "object",
                     "properties": {
                         "path": {"type": "string"},
+                        "is_human_filename": {
+                            "type": "boolean",
+                            "description": (
+                                "True if the existing filename looks like an intentional human-written title worth "
+                                "asking before overwriting. False if it is scraped, auto-generated, a random/hash/base64 "
+                                "ID (e.g. 'FLAZHTxXwAQJ-ni', '02d88284...', '9h3lba7gphx41'), a camera/app name "
+                                "('IMG_1234', 'signal-2025-...', 'Screenshot_...', 'SnapInsta.to_...', 'unknown-10'), "
+                                "a repost-bot/URL dump ('Video by ...', 'chaotic memes - Real [12345]', 't.co/...'), "
+                                "or generic ('video.mp4')."
+                            ),
+                        },
+                        "useful_filename_terms": {
+                            "type": "string",
+                            "description": (
+                                "ONLY meaningful human-written words from the existing filename worth keeping in the "
+                                "new name. MUST OMIT all random/hash/base64 IDs ('FLAZHTxXwAQJ-ni'), YouTube/Reddit/Twitter "
+                                "IDs ('[V4A37PDduls]', '-v0-dgot0w3rjy391'), timestamps, app prefixes, URLs, and handles. "
+                                "Return empty string if the existing filename has no meaningful human words."
+                            ),
+                        },
                         "exact_text": {
                             "type": "string",
                             "description": (
@@ -101,6 +119,8 @@ AGY_BATCH_SCHEMA = json.dumps(
                     },
                     "required": [
                         "path",
+                        "is_human_filename",
+                        "useful_filename_terms",
                         "exact_text",
                         "audio_transcript",
                         "audio_keywords",
@@ -234,8 +254,8 @@ def audit_filenames_with_agy(
         "(NOTE: famous public figures, brands, iconic accounts like Elon Musk/Donald Trump/dril, or joke outlets like The Onion are ALLOWED).\n"
         "3. Profile-picture avatar filler or generic user labels ('profile picture', 'Twitter user', 'TikTok user', "
         "'Facebook commenter', 'Reddit commenter', or a character clearly pulled only from a poster's pfp).\n"
-        "4. Raw scraper/platform/4chan IDs leaked into the title (e.g., YouTube IDs like 'V4A37PDduls', '92cwKCU8Z5c', "
-        "4chan 'Anonymous (ID ...)' / 'No.362050242', or snowflake IDs).\n"
+        "4. Raw scraper/platform/4chan/random base64url IDs leaked into the title (e.g., Twitter media IDs like 'FLAZHTxXwAQJ-ni', "
+        "Reddit '-v0-dgot0w3rjy391', YouTube IDs like 'V4A37PDduls', 4chan 'Anonymous (ID ...)' / 'No.362050242', or snowflake IDs).\n"
         "5. Meaningful caption/punchline obviously cut off mid-thought because noise above wasted space.\n\n"
         "Return an entry for EVERY ID below with `path` set to the exact ID (e.g. 'f1'), boolean `violates`, and concise `reason`.\n\n"
         "Candidates:\n" + "\n".join(lines)
@@ -277,35 +297,25 @@ def audit_filenames_with_agy(
 
 
 def analyze_batch_with_agy(
-    batch: list[tuple[Path, str, str | None]] | list[tuple[Path, str]],
+    batch: list[tuple[Path, str]],
     target_dir: Path,
     model: str,
     effort: str,
 ) -> dict[Path, dict[str, Any]]:
-    """Invoke headless `agy --print --mode plan --json-schema` on a batch of (path, name_kind[, hint_stem])."""
+    """Invoke headless `agy --print --mode plan --json-schema` on a batch of (path, existing_filename)."""
     previews: dict[Path, Path] = {}
     read_map: dict[str, Path] = {}
     lines: list[str] = []
 
     try:
-        for entry in batch:
-            if len(entry) == 3:
-                orig_path, name_kind, hint_stem = entry
-            else:
-                orig_path, name_kind = entry
-                hint_stem = orig_path.stem if name_kind == "human" else None
+        for orig_path, existing_name in batch:
             preview = _make_agy_preview(orig_path)
             inspect_path = preview if preview else orig_path
             if preview:
                 previews[orig_path] = preview
             read_map[str(inspect_path)] = orig_path
             read_map[str(orig_path)] = orig_path
-            hint = ""
-            if name_kind == "human" and hint_stem:
-                clean_hint = RE_BRACKET_ID.sub("", hint_stem).strip()
-                if clean_hint:
-                    hint = f" (existing human filename hint: {clean_hint!r} — preserve useful context/terms from it)"
-            lines.append(f"- {inspect_path}{hint}")
+            lines.append(f"- {inspect_path}  (existing_filename: {existing_name!r})")
 
         prompt = (
             "Call read_file in parallel on EVERY file listed below, inspect the visual content, on-screen text, "
@@ -313,18 +323,24 @@ def analyze_batch_with_agy(
             "Rules:\n"
             "1. Do NOT modify or run commands on any files.\n"
             "2. Set each item's `path` to the exact file path listed below.\n"
-            "3. `exact_text`: copy ONLY meaningful visible captions, subtitles, tweets, or signs that are part of the meme/joke verbatim. "
+            "3. `is_human_filename` & `useful_filename_terms`: inspect `existing_filename`. "
+            "Set `is_human_filename=true` ONLY if it has a real human-written title; set `false` for random/base64/hash/numeric IDs "
+            "(like 'FLAZHTxXwAQJ-ni.png', '02d88284...jpg', '9h3lba7gphx41.webp'), camera/app names ('IMG_...', 'signal-2025-...', "
+            "'Screenshot_...', 'SnapInsta.to_...', 'unknown-10'), repost dumps ('Video by ...', 't.co/...', 'chaotic memes - Real [...]'), "
+            "or generic names ('video.mp4'). Put ONLY genuine human title words into `useful_filename_terms` — NEVER include random IDs, "
+            "YouTube/Reddit/Twitter IDs ('[V4A37PDduls]', '-v0-dgot0w3rjy391'), timestamps, handles, or URLs (use '' if none).\n"
+            "4. `exact_text`: copy ONLY meaningful visible captions, subtitles, tweets, or signs that are part of the meme/joke verbatim. "
             "OMIT boilerplate noise that nobody searches for: copyright/fair-use disclaimers ('I do not own the shown footage', 'All rights reserved'), "
             "restoration/uploader credits, video watermarks, 'Like/Share/Subscribe' overlays, phone status bars (carrier/time/battery), "
             "generic app UI chrome ('Follow', 'Reply to...', 'Haha'), post dates/timestamps ('Jun 5', '4:16 PM', '13 h'), engagement counts ('20.5k', '5 Awards'), "
             "generic news/link-preview domain headers ('UNILAD.CO.UK', 'DAILYMAIL.CO.UK' unless the outlet itself is part of the joke like The Onion), "
             "and unknown/random social media usernames/display names (ONLY keep an author's name/handle if they are a notable public figure, brand, or iconic account "
             "like Elon Musk, Donald Trump, dril, etc., or if the username itself is part of the joke). Leave empty if no meaningful text appears.\n"
-            "4. `audio_transcript`: transcribe spoken dialogue, recognizable song lyrics/title, and notable sound effects.\n"
-            "5. `audio_keywords`: concise searchable audio highlight — keep complete iconic quotes, song title + artist, or soundbite phrases intact.\n"
-            "6. `characters`: list only people, celebrities, fictional characters, or animals actually depicted in the meme — "
+            "5. `audio_transcript`: transcribe spoken dialogue, recognizable song lyrics/title, and notable sound effects.\n"
+            "6. `audio_keywords`: concise searchable audio highlight — keep complete iconic quotes, song title + artist, or soundbite phrases intact.\n"
+            "7. `characters`: list only people, celebrities, fictional characters, or animals actually depicted in the meme — "
             "OMIT tiny social-media profile-picture avatars and generic filler like 'Twitter user' or 'TikTok user' unless the avatar is part of the joke.\n"
-            "7. `setting`, `joke_or_template`, `keywords`: be specific and rich with searchable names, "
+            "8. `setting`, `joke_or_template`, `keywords`: be specific and rich with searchable names, "
             "shows/movies/games, locations, meme templates, emotions, and synonyms someone would type to find this meme.\n\n"
             "Files:\n" + "\n".join(lines)
         )
@@ -406,10 +422,9 @@ def _filter_novel_words(text: str, seen_tokens: set[str]) -> str:
 def build_searchable_filename(
     analysis: dict[str, Any],
     ext: str,
-    existing_human_stem: str | None = None,
     max_stem_bytes: int = TARGET_STEM_BYTES,
 ) -> str:
-    """Pack exact text, audio highlights, characters, setting, joke, and keywords into <=255-byte filename."""
+    """Pack exact text, useful existing title terms, audio highlights, characters, setting, joke, and keywords into <=255B."""
     ext_bytes = len(ext.encode("utf-8"))
     budget = min(max_stem_bytes, MAX_FILENAME_BYTES - ext_bytes - 12)
 
@@ -444,10 +459,10 @@ def build_searchable_filename(
     if exact_text:
         _try_add(exact_text, cap=115)
 
-    # 2. Preserve existing human-written stem terms (strip scraper [id] tags so IDs don't pollute the name)
-    if existing_human_stem:
-        clean_existing = RE_BRACKET_ID.sub("", existing_human_stem).strip()
-        novel_existing = _filter_novel_words(clean_existing, set(seen))
+    # 2. Meaningful human title terms extracted by the model from existing_filename (no gibberish IDs)
+    useful_terms = clean_text(str(analysis.get("useful_filename_terms") or ""))
+    if useful_terms:
+        novel_existing = _filter_novel_words(useful_terms, set(seen))
         if novel_existing:
             _try_add(novel_existing, cap=65)
 
@@ -491,8 +506,8 @@ def build_searchable_filename(
     return f"{stem}{ext}"
 
 
-# Job tuple: (path, sha256, name_kind, hint_stem, target_status, audit_candidate_name)
-_RenameJob = tuple[Path, str, str, str | None, str, str]
+# Job tuple: (path, sha256, original_filename, bucket, audit_candidate_name)
+_RenameJob = tuple[Path, str, str, str, str]
 
 
 def _chunk_batches(items: list[_RenameJob], batch_size: int) -> list[list[_RenameJob]]:
@@ -561,9 +576,8 @@ def run_rename(
                 if existing["current_path"] != str(p):
                     db.update_status_and_path(sha, st, p)
                 if reanalyze and st == "renamed":
-                    orig_kind = existing["name_kind"] or "scraped"
-                    orig_hint = Path(existing["original_path"]).stem if orig_kind == "human" else None
-                    to_process.append((p, sha, orig_kind, orig_hint, "renamed", p.name))
+                    orig_name = Path(existing["original_path"]).name
+                    to_process.append((p, sha, orig_name, "renamed", p.name))
                     if limit is not None and len(to_process) >= limit:
                         break
                     continue
@@ -573,10 +587,8 @@ def run_rename(
                 if existing["current_path"] != str(p):
                     db.update_status_and_path(sha, st, p)
                 if reanalyze:
-                    kind = existing["name_kind"] or classify_filename(p.name)
-                    hint = p.stem if kind == "human" else None
                     audit_name = existing["proposed_name"] or p.name
-                    to_process.append((p, sha, kind, hint, "pending_approval", audit_name))
+                    to_process.append((p, sha, p.name, "pending_approval", audit_name))
                     if limit is not None and len(to_process) >= limit:
                         break
                     continue
@@ -584,14 +596,13 @@ def run_rename(
                 continue
         if reanalyze:
             continue
-        kind = classify_filename(p.name)
-        to_process.append((p, sha, kind, p.stem if kind == "human" else None, "new", p.name))
+        to_process.append((p, sha, p.name, "new", p.name))
         if limit is not None and len(to_process) >= limit:
             break
 
     if reanalyze == "filename":
-        n_ren = sum(1 for x in to_process if x[4] == "renamed")
-        n_pend = sum(1 for x in to_process if x[4] == "pending_approval")
+        n_ren = sum(1 for x in to_process if x[3] == "renamed")
+        n_pend = sum(1 for x in to_process if x[3] == "pending_approval")
         print(
             f"[rename] Auditing {len(to_process)} name(s) against rules "
             f"({n_ren} renamed, {n_pend} pending review | filename-only, {model}/{effort})..."
@@ -609,7 +620,7 @@ def run_rename(
             nonlocal audit_errors, audited
             if STOP_EVENT.is_set():
                 return
-            candidates = [(x[0], x[5]) for x in chunk]
+            candidates = [(x[0], x[4]) for x in chunk]
             try:
                 verdicts = audit_filenames_with_agy(candidates, target_dir, model, effort)
             except Exception as exc:
@@ -620,7 +631,7 @@ def run_rename(
             with audit_lock:
                 for entry in chunk:
                     audited += 1
-                    p, _, _, _, bucket, audit_name = entry
+                    p, _, _, bucket, audit_name = entry
                     violates, reason = verdicts.get(p, (False, ""))
                     if violates:
                         violators.append(entry)
@@ -632,8 +643,8 @@ def run_rename(
             for f in concurrent.futures.as_completed(futs):
                 f.result()
 
-        v_ren = sum(1 for x in violators if x[4] == "renamed")
-        v_pend = sum(1 for x in violators if x[4] == "pending_approval")
+        v_ren = sum(1 for x in violators if x[3] == "renamed")
+        v_pend = sum(1 for x in violators if x[3] == "pending_approval")
         print(
             f"[rename] Filename audit complete: {len(violators)}/{len(to_process)} violated rules "
             f"({v_ren} renamed, {v_pend} pending review | {audit_errors} audit errors)."
@@ -664,14 +675,12 @@ def run_rename(
     def _handle_result(
         p: Path,
         sha: str,
-        kind: str,
-        hint_stem: str | None,
         bucket: str,
         analysis: dict[str, Any],
     ) -> None:
         nonlocal auto_renamed, queued_approval, processed
-        existing_hint = hint_stem if kind == "human" else None
-        proposed = build_searchable_filename(analysis, p.suffix.lower(), existing_human_stem=existing_hint)
+        kind = "human" if analysis.get("is_human_filename") else "scraped"
+        proposed = build_searchable_filename(analysis, p.suffix.lower())
         st = p.stat()
 
         rec = {
@@ -695,9 +704,8 @@ def run_rename(
             "proposed_name": proposed,
         }
 
-        # Apply directly on disk if: already renamed (reanalyze), scraped, or --auto-approve-all.
-        # Pending review files stay pending_approval unless --auto-approve-all is explicitly set.
-        should_apply = (bucket == "renamed") or (bucket == "new" and kind == "scraped") or auto_approve_all
+        # Apply directly on disk if: already renamed (reanalyze), model says non-human filename, or --auto-approve-all.
+        should_apply = (bucket == "renamed") or (kind == "scraped") or auto_approve_all
         if should_apply:
             action_label = "REANALYZE" if bucket == "renamed" else "AUTO"
             history_action = "reanalyze_rename" if bucket == "renamed" else "auto_rename"
@@ -740,19 +748,19 @@ def run_rename(
         nonlocal errors
         if STOP_EVENT.is_set():
             return
-        agy_input = [(p, kind, hint) for p, _, kind, hint, _, _ in batch]
+        agy_input = [(p, orig_name) for p, _, orig_name, _, _ in batch]
         results: dict[Path, dict[str, Any]] = {}
         try:
             results = analyze_batch_with_agy(agy_input, target_dir, model, effort)
         except Exception as exc:
             print(f"  [!] Batch call failed ({len(batch)} files): {exc}", file=sys.stderr)
 
-        for p, sha, kind, hint, bucket, _ in batch:
+        for p, sha, orig_name, bucket, _ in batch:
             if STOP_EVENT.is_set():
                 return
             if p not in results:
                 try:
-                    single = analyze_batch_with_agy([(p, kind, hint)], target_dir, model, effort)
+                    single = analyze_batch_with_agy([(p, orig_name)], target_dir, model, effort)
                     if p in single:
                         results[p] = single[p]
                 except Exception as exc:
@@ -762,7 +770,7 @@ def run_rename(
                     continue
             if p in results:
                 try:
-                    _handle_result(p, sha, kind, hint, bucket, results[p])
+                    _handle_result(p, sha, bucket, results[p])
                 except Exception as exc:
                     with lock:
                         errors += 1

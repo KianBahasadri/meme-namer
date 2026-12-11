@@ -87,7 +87,7 @@ def run_status(target_dir: Path, db: CacheDB, recursive: bool, patterns: list[st
     print(f"Cache DB        : {db.path}")
     print(f"Ignore patterns : {len(patterns)} ({target_dir / IGNORE_FILENAME})")
     print(f"Eligible files  : {len(files)} (video={by_class['video']}, image={by_class['image']}, audio={by_class['audio']}, doc={by_class['doc']})")
-    print(f"Filename split  : {scraped} scraped/gibberish (auto-rename) | {human} human-readable (approval required)")
+    print(f"Filename est.   : ~{scraped} obvious scraped/generic | {human} other (model classifies during rename)")
     print(f"Cache statuses  : {counts or 'empty'}")
     print(f"Undo history    : {hist} recorded rename(s)")
 
