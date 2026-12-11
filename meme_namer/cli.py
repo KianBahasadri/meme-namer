@@ -17,6 +17,7 @@ from . import (
     IGNORE_FILENAME,
     STOP_EVENT,
     VERSION,
+    AgyFatalError,
     apply_process_throttling,
     install_signal_handlers,
     require_binaries,
@@ -263,6 +264,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _print_backup_reminder(edited: int) -> None:
+    if edited <= 0 or not (Path.home() / "backup.sh").is_file():
+        return
+    print(
+        f"\n[backup] Modified {edited} file(s) on disk — sync your rclone bucket with:\n"
+        "  ~/backup.sh --no-interactive"
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     install_signal_handlers()
     parser = build_parser()
@@ -272,6 +282,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     args = parser.parse_args(raw_argv)
     db = CacheDB(args.cache_db)
+    edited = 0
 
     try:
         if args.command == "search":
@@ -279,7 +290,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "undo":
-            run_undo(db, count=args.last, undo_all=args.undo_all, dry_run=args.dry_run)
+            reverted = run_undo(db, count=args.last, undo_all=args.undo_all, dry_run=args.dry_run)
+            if not args.dry_run:
+                edited += reverted
             return 0
 
         if args.command == "ignore":
@@ -336,13 +349,15 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 require_binaries("ffmpeg", "ffprobe")
             ai_w = explicit_workers if explicit_workers is not None else (2 if low_prio else DEFAULT_WORKERS)
-            run_dedupe(
+            removed = run_dedupe(
                 target_dir, db, args.recursive, patterns,
                 apply=args.apply, quarantine=args.quarantine, workers=workers,
                 hwaccel_mode=args.hwaccel,
                 use_ai=use_ai, model=args.model, effort=args.effort,
                 ai_workers=ai_w, rejudge=args.rejudge,
             )
+            if args.apply:
+                edited += removed
             return 0
 
         if args.command == "transcode":
@@ -355,20 +370,22 @@ def main(argv: list[str] | None = None) -> int:
                 convert_webp=not args.keep_webp,
                 ffmpeg_threads=ffmpeg_threads,
             )
-            run_transcode(
+            converted = run_transcode(
                 target_dir, db, args.recursive, patterns,
                 dry_run=args.dry_run, convert_webp=not args.keep_webp, workers=workers,
                 opts=topts,
             )
+            if not args.dry_run:
+                edited += converted
             return 0
 
         if args.command == "review":
-            run_review(target_dir, db)
+            edited += run_review(target_dir, db)
             return 0
 
         if args.command == "rename":
             require_binaries("agy", "ffmpeg", "ffprobe")
-            _, pending, _ = run_rename(
+            renamed, pending, _ = run_rename(
                 target_dir, db, args.recursive, patterns,
                 model=args.model, effort=args.effort,
                 workers=workers, batch_size=args.batch_size,
@@ -376,21 +393,25 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.limit,
                 reanalyze=args.reanalyze,
             )
+            if not args.dry_run:
+                edited += renamed
             if not args.dry_run and not args.no_review and pending > 0 and sys.stdin.isatty() and not STOP_EVENT.is_set():
                 print()
-                run_review(target_dir, db)
+                edited += run_review(target_dir, db)
             return 0
 
         if args.command == "run":
             require_binaries("agy", "ffmpeg", "ffprobe")
             if not args.skip_dedupe and not STOP_EVENT.is_set():
-                run_dedupe(
+                removed = run_dedupe(
                     target_dir, db, args.recursive, patterns,
                     apply=not args.dry_run, quarantine=args.quarantine, workers=dedupe_workers,
                     hwaccel_mode=args.hwaccel,
                     use_ai=not args.no_ai_dedupe, model=args.model, effort=args.effort,
                     ai_workers=workers, rejudge=args.rejudge,
                 )
+                if not args.dry_run:
+                    edited += removed
             if not args.skip_transcode and not STOP_EVENT.is_set():
                 topts = TranscodeOptions(
                     encoder=args.encoder,
@@ -400,24 +421,37 @@ def main(argv: list[str] | None = None) -> int:
                     convert_webp=not args.keep_webp,
                     ffmpeg_threads=ffmpeg_threads,
                 )
-                run_transcode(
+                converted = run_transcode(
                     target_dir, db, args.recursive, patterns,
                     dry_run=args.dry_run, convert_webp=not args.keep_webp, workers=workers,
                     opts=topts,
                 )
+                if not args.dry_run:
+                    edited += converted
             if not STOP_EVENT.is_set():
-                _, pending, _ = run_rename(
+                renamed, pending, _ = run_rename(
                     target_dir, db, args.recursive, patterns,
                     model=args.model, effort=args.effort,
                     workers=workers, batch_size=args.batch_size,
                     dry_run=args.dry_run, auto_approve_all=args.auto_approve_all,
                     limit=args.limit,
                 )
+                if not args.dry_run:
+                    edited += renamed
                 if not args.dry_run and not args.no_review and pending > 0 and sys.stdin.isatty() and not STOP_EVENT.is_set():
                     print()
-                    run_review(target_dir, db)
+                    edited += run_review(target_dir, db)
             return 0
 
         return 0
+    except AgyFatalError as exc:
+        edited += int(getattr(exc, "edited", 0))
+        print(f"\n[!] Stopping immediately: {exc}", file=sys.stderr)
+        print(
+            "[!] Completed work has been saved to cache. Fix quota/auth (or pass another --model) and re-run to resume.",
+            file=sys.stderr,
+        )
+        return 2
     finally:
         db.close()
+        _print_backup_reminder(edited)

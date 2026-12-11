@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -112,6 +113,45 @@ def require_binaries(*names: str) -> None:
     if missing:
         print(f"Error: required tool(s) not found on PATH: {', '.join(missing)}", file=sys.stderr)
         sys.exit(1)
+
+
+class AgyFatalError(RuntimeError):
+    """Unrecoverable agy failure (e.g. quota exhausted, auth/permission error) that should halt immediately."""
+
+
+_FATAL_AGY_STATUSES = {"RESOURCE_EXHAUSTED", "UNAUTHENTICATED", "PERMISSION_DENIED"}
+_RE_FATAL_AGY_TEXT = re.compile(
+    r"RESOURCE_EXHAUSTED|Individual quota reached|quota exceeded|UNAUTHENTICATED|PERMISSION_DENIED|"
+    r"not logged in|please log in|authentication required",
+    re.IGNORECASE,
+)
+
+
+def raise_for_agy_error(returncode: int, stderr: str, stdout: str) -> None:
+    """Inspect a failed `agy` invocation and raise AgyFatalError on quota/auth errors or RuntimeError otherwise."""
+    raw = (stderr or stdout or "").strip()
+    short_msg = ""
+    is_fatal = False
+
+    for line in raw.splitlines():
+        if line.startswith("AGY_ERROR:"):
+            try:
+                err_obj = json.loads(line[len("AGY_ERROR:") :].strip())
+                status = str(err_obj.get("status") or "").upper()
+                short_msg = str(err_obj.get("short_error") or "").strip()
+                if status in _FATAL_AGY_STATUSES or err_obj.get("error_code") in {401, 403, 429}:
+                    is_fatal = True
+            except Exception:
+                pass
+            break
+
+    if not is_fatal and _RE_FATAL_AGY_TEXT.search(raw):
+        is_fatal = True
+
+    detail = short_msg or raw[:400]
+    if is_fatal:
+        raise AgyFatalError(f"agy exited {returncode}: {detail}")
+    raise RuntimeError(f"agy exited {returncode}: {detail}")
 
 
 def get_cache_dir() -> Path:

@@ -26,9 +26,11 @@ from . import (
     RE_WHITESPACE,
     STOP_EVENT,
     TARGET_STEM_BYTES,
+    AgyFatalError,
     ProgressBar,
     get_ffmpeg_threads,
     get_tmp_dir,
+    raise_for_agy_error,
 )
 from .cache import CacheDB
 from .discovery import (
@@ -282,7 +284,7 @@ def audit_filenames_with_agy(
         timeout=AGY_TIMEOUT_SECONDS,
     )
     if r.returncode != 0:
-        raise RuntimeError(f"agy exited {r.returncode}: {(r.stderr or r.stdout)[:400]}")
+        raise_for_agy_error(r.returncode, r.stderr, r.stdout)
 
     payload = json.loads(r.stdout)
     structured = payload.get("structured_output")
@@ -377,7 +379,7 @@ def analyze_batch_with_agy(
             timeout=AGY_TIMEOUT_SECONDS,
         )
         if r.returncode != 0:
-            raise RuntimeError(f"agy exited {r.returncode}: {(r.stderr or r.stdout)[:400]}")
+            raise_for_agy_error(r.returncode, r.stderr, r.stdout)
 
         payload = json.loads(r.stdout)
         structured = payload.get("structured_output")
@@ -599,17 +601,26 @@ def run_rename(
         audit_chunks = [to_process[i : i + AUDIT_BATCH_SIZE] for i in range(0, len(to_process), AUDIT_BATCH_SIZE)]
         violators: list[_RenameJob] = []
         audit_errors = 0
+        audit_fatal: AgyFatalError | None = None
         audit_lock = threading.Lock()
 
         with ProgressBar(len(to_process), label="audit") as audit_bar:
             def _audit_chunk(chunk: list[_RenameJob]) -> None:
-                nonlocal audit_errors
+                nonlocal audit_errors, audit_fatal
                 if STOP_EVENT.is_set():
                     return
                 candidates = [(x[0], x[4]) for x in chunk]
                 try:
                     verdicts = audit_filenames_with_agy(candidates, target_dir, model, effort)
+                except AgyFatalError as exc:
+                    with audit_lock:
+                        if audit_fatal is None:
+                            audit_fatal = exc
+                        STOP_EVENT.set()
+                    return
                 except Exception as exc:
+                    if STOP_EVENT.is_set():
+                        return
                     with audit_lock:
                         audit_errors += len(chunk)
                     audit_bar.advance(
@@ -636,6 +647,15 @@ def run_rename(
                 futs = [ex.submit(_audit_chunk, c) for c in audit_chunks]
                 for f in concurrent.futures.as_completed(futs):
                     f.result()
+                    if STOP_EVENT.is_set():
+                        for pending_f in futs:
+                            pending_f.cancel()
+                        break
+
+        if audit_fatal is not None:
+            raise audit_fatal
+        if STOP_EVENT.is_set():
+            return (0, already_pending, audit_errors)
 
         v_ren = sum(1 for x in violators if x[3] == "renamed")
         v_pend = sum(1 for x in violators if x[3] == "pending_approval")
@@ -662,6 +682,7 @@ def run_rename(
     auto_renamed = 0
     queued_approval = 0
     errors = 0
+    fatal_error: AgyFatalError | None = None
     lock = threading.Lock()
 
     with ProgressBar(len(to_process), label="rename") as bar:
@@ -729,14 +750,22 @@ def run_rename(
                 bar.advance(1, message=f"  {tag} {p.name}\n      ?> {proposed}")
 
         def _process_batch(batch: list[_RenameJob]) -> None:
-            nonlocal errors
+            nonlocal errors, fatal_error
             if STOP_EVENT.is_set():
                 return
             agy_input = [(p, orig_name) for p, _, orig_name, _, _ in batch]
             results: dict[Path, dict[str, Any]] = {}
             try:
                 results = analyze_batch_with_agy(agy_input, target_dir, model, effort)
+            except AgyFatalError as exc:
+                with lock:
+                    if fatal_error is None:
+                        fatal_error = exc
+                    STOP_EVENT.set()
+                return
             except Exception as exc:
+                if STOP_EVENT.is_set():
+                    return
                 bar.log(f"  [!] Batch call failed ({len(batch)} files): {exc}", stream=sys.stderr)
 
             for p, sha, orig_name, bucket, _ in batch:
@@ -747,7 +776,15 @@ def run_rename(
                         single = analyze_batch_with_agy([(p, orig_name)], target_dir, model, effort)
                         if p in single:
                             results[p] = single[p]
+                    except AgyFatalError as exc:
+                        with lock:
+                            if fatal_error is None:
+                                fatal_error = exc
+                            STOP_EVENT.set()
+                        return
                     except Exception as exc:
+                        if STOP_EVENT.is_set():
+                            return
                         with lock:
                             errors += 1
                         bar.advance(1, message=f"  [!] Failed {p.name}: {exc}", stream=sys.stderr)
@@ -768,6 +805,14 @@ def run_rename(
             futs = [ex.submit(_process_batch, b) for b in batches]
             for f in concurrent.futures.as_completed(futs):
                 f.result()
+                if STOP_EVENT.is_set():
+                    for pending_f in futs:
+                        pending_f.cancel()
+                    break
+
+    if fatal_error is not None:
+        fatal_error.edited = 0 if dry_run else auto_renamed  # type: ignore[attr-defined]
+        raise fatal_error
 
     total_pending = len(db.list_pending(target_dir)) if not dry_run else (already_pending + queued_approval)
     print(

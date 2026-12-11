@@ -27,8 +27,10 @@ from . import (
     DUPLICATES_DIRNAME,
     RE_BRACKET_ID,
     STOP_EVENT,
+    AgyFatalError,
     ProgressBar,
     get_tmp_dir,
+    raise_for_agy_error,
 )
 from .cache import CacheDB
 from .discovery import classify_filename, discover_files, media_class, sha256_file, unique_target_path
@@ -490,7 +492,7 @@ def judge_duplicate_group_with_agy(
             timeout=AGY_TIMEOUT_SECONDS,
         )
         if r.returncode != 0:
-            raise RuntimeError(f"agy exited {r.returncode}: {(r.stderr or r.stdout)[:400]}")
+            raise_for_agy_error(r.returncode, r.stderr, r.stdout)
 
         payload = json.loads(r.stdout)
         structured = payload.get("structured_output")
@@ -747,11 +749,13 @@ def run_dedupe(
         )
         if ai_todo:
             judged = 0
+            judge_fatal: AgyFatalError | None = None
             judge_lock = threading.Lock()
 
             def _judge_one(
                 entry: tuple[int, str, dict[str, list[MediaItem]], list[MediaItem], str],
             ) -> tuple[int, str, dict[str, list[MediaItem]], str, dict[str, Any] | None, str]:
+                nonlocal judge_fatal
                 gidx, reason, sha_buckets, reps, gkey = entry
                 if STOP_EVENT.is_set():
                     return (gidx, reason, sha_buckets, gkey, None, "interrupted")
@@ -760,6 +764,12 @@ def run_dedupe(
                         reps, reason, target_dir, model=model, effort=effort, hwaccel=hwaccel
                     )
                     return (gidx, reason, sha_buckets, gkey, dec, "")
+                except AgyFatalError as exc:
+                    with judge_lock:
+                        if judge_fatal is None:
+                            judge_fatal = exc
+                        STOP_EVENT.set()
+                    return (gidx, reason, sha_buckets, gkey, None, "")
                 except Exception as exc:
                     return (gidx, reason, sha_buckets, gkey, None, str(exc))
 
@@ -767,11 +777,11 @@ def run_dedupe(
                 with concurrent.futures.ThreadPoolExecutor(max_workers=ai_conc) as ex:
                     futs = [ex.submit(_judge_one, entry) for entry in ai_todo]
                     for fut in concurrent.futures.as_completed(futs):
+                        gidx, reason, sha_buckets, gkey, dec, err = fut.result()
                         if STOP_EVENT.is_set():
                             for f in futs:
                                 f.cancel()
                             break
-                        gidx, reason, sha_buckets, gkey, dec, err = fut.result()
                         with judge_lock:
                             judged += 1
                             if dec is not None:
@@ -792,6 +802,9 @@ def run_dedupe(
                                     message=f"  [!] AI visual judge failed on group {gidx + 1} (skipping safely): {err}",
                                     stream=sys.stderr,
                                 )
+
+            if judge_fatal is not None:
+                raise judge_fatal
 
     if STOP_EVENT.is_set():
         print("[dedupe] Interrupted — saved completed AI verdicts to cache.")

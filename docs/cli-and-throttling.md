@@ -50,4 +50,8 @@ Default worker resolution in `main()`:
 - First signal sets the shared `STOP_EVENT` (`threading.Event`) and lets in-flight tasks finish and flush cache writes before exiting cleanly.
 - Second signal exits immediately with code `130`.
 
+`raise_for_agy_error()` / `AgyFatalError` (in `meme_namer/__init__.py`) detect unrecoverable `agy` failures (`RESOURCE_EXHAUSTED`/HTTP 429 quota limits, `UNAUTHENTICATED`/401, `PERMISSION_DENIED`/403), immediately set `STOP_EVENT`, cancel pending worker futures across `rename`/`audit`/`dedupe`, preserve completed cache state, and exit with status `2` instead of retrying remaining files.
+
 `ProgressBar` (in `meme_namer/__init__.py`) renders a thread-safe, width-clamped bottom-pinned progress bar on TTYs (`label [███░░░] pct% | done · left | ETA ...`) across `rename`, `audit`, `transcode`, `probe`, `fingerprint`, and `judge` stages. Scrolling status lines (`AUTO`, `QUEUED REVIEW`, `REANALYZE`, `VIOLATION`, transcode lines, and stderr errors) print cleanly above the bar without repeating `[done/total]` prefixes; on non-TTY streams it omits ANSI cursor control codes.
+
+After any command that modifies files on disk (`rename`, `review`, `transcode`, `dedupe --apply`, `undo`, `run` — including partial runs halted by quota/interrupt), `_print_backup_reminder()` in `meme_namer/cli.py` prints a reminder with `~/backup.sh --no-interactive` whenever `~/backup.sh` exists.
