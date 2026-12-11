@@ -17,7 +17,7 @@ CLI parsing and dispatch live in `meme_namer/cli.py` (`build_parser()`, `main()`
 | `dedupe [dir]` | Find exact & perceptual duplicates; dry-run by default (`--apply` to act) | `agy` (unless `--no-ai`), `ffmpeg`, `ffprobe` |
 | `transcode [dir]` | Normalize codecs for universal playback (`--encoder` required) | `ffmpeg`, `ffprobe` |
 | `rename [dir]` | Analyze uncached files via `agy`, auto-rename scraped, queue human, then prompt `review` | `agy`, `ffmpeg`, `ffprobe` |
-| `review [dir]` | Interactively approve, edit, pin, keep, or skip pending human-named files | none |
+| `review [dir]` | Interactively approve, edit, redo, pin, keep, or skip pending human-named files (`--model`, `--effort`) | none (`agy` on `[r]edo`) |
 | `search QUERY...` | Full-text search cached metadata (`-n/--limit` default 25, `--paths-only`) | none |
 | `ignore PATTERNS...` | Append patterns to `.meme-namer-ignore` (`-d/--dir`, default `.`) | none |
 | `undo` | Revert recorded renames (`--last N` default 1, `--all`, `--dry-run`) | none |

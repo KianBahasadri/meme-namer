@@ -5,7 +5,7 @@ Multimodal meme analysis, filename construction, and interactive approval live i
 ## Multimodal Analysis via `agy`
 
 - Defaults: `DEFAULT_MODEL = "gemini-4-neon-low"`, `DEFAULT_EFFORT = "low"`, `DEFAULT_BATCH_SIZE = 4`, `AGY_TIMEOUT_SECONDS = 240`.
-- `run_rename()` skips files whose SHA-256 already exists in `files` with status `renamed`, `kept`, or `pending_approval` (syncing `current_path` if moved externally) and stops after `--limit N` uncached files if set.
+- `run_rename()` skips files whose SHA-256 already exists in `files` with status `renamed`, `kept`, or `pending_approval` (syncing `current_path` if moved externally) and stops after `--limit N` uncached files if set. Passing `--reanalyze-pending` instead re-analyzes only existing `pending_approval` files with the current prompt/model.
 - **Batching (`_chunk_batches`)**: small files are grouped into batches of `--batch-size`; videos > 5 MiB run solo (batch size 1). Batches execute across `workers` threads.
 - **Previews (`_make_agy_preview`)**: generated in `<cache_dir>/tmp` only when `size > 15 MiB` (`AGY_DIRECT_MAX_BYTES`) or suffix is not in `AGY_NATIVE_EXTS` (`.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.mp4`, `.mp3`, `.wav`, `.pdf`):
   - Video: up to 120s, max 480px wide, 2 fps, `libx264` CRF 30 `veryfast`, 64k mono AAC @ 22050 Hz (`.mp4`, `timeout=120`).
@@ -35,4 +35,4 @@ Packs analysis fields into a UTF-8-safe filename within Linux's 255-byte limit (
 - **Human-named files**: stored in `files` with `status = "pending_approval"` and `proposed_name`; disk file is untouched until reviewed.
 - **`run_review(target_dir, db)`** (also launched automatically at the end of `rename` and `run` when stdout/stdin is a TTY, not `--dry-run`, not `--no-review`, and pending > 0):
   - Iterates `pending_approval` rows under `target_dir` (marking vanished files `missing`).
-  - Prompts `[y]es` (rename, `approved_rename`), `[e]dit` (custom name, `edited_rename`), `[p]in` (append exact filename to `.meme-namer-ignore` and mark `kept`), `[k]eep` (mark `kept` once), `[s]kip` (leave pending), `[A]pprove all`, or `[q]uit`.
+  - Prompts `[y]es` (rename, `approved_rename`), `[e]dit` (custom name, `edited_rename`), `[r]edo` (re-run `agy` on that file with an optional user hint and immediately re-display the new proposal), `[p]in` (append exact filename to `.meme-namer-ignore` and mark `kept`), `[k]eep` (mark `kept` once), `[s]kip` (leave pending), `[A]pprove all`, or `[q]uit`.

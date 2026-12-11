@@ -203,6 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ren.add_argument("--dry-run", action="store_true")
     p_ren.add_argument("--no-review", action="store_true")
     p_ren.add_argument("--auto-approve-all", action="store_true")
+    p_ren.add_argument("--reanalyze-pending", action="store_true", help="Re-run AI analysis on existing pending_approval files only")
     p_ren.add_argument("--limit", type=int, default=None)
 
     # transcode only
@@ -230,8 +231,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_dd.add_argument("--rejudge", action="store_true", help="Ignore cached AI dedupe verdicts and re-inspect visually")
 
     # review
-    p_rev = sub.add_parser("review", help="Interactively approve, edit, or pin pending human-named files")
+    p_rev = sub.add_parser("review", help="Interactively approve, edit, redo, or pin pending human-named files")
     p_rev.add_argument("dir", nargs="?", type=Path, default=Path("."), help="Target meme directory")
+    p_rev.add_argument("--model", default=None, help=f"Override model for [r]edo (default: cached or {DEFAULT_MODEL})")
+    p_rev.add_argument("--effort", default=None, choices=["none", "low", "medium", "high", "xhigh", "max"], help="Override effort for [r]edo")
 
     # search
     p_sr = sub.add_parser("search", help="Full-text search cached meme text, transcripts, characters, and keywords")
@@ -357,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "review":
-            run_review(target_dir, db)
+            run_review(target_dir, db, model=args.model, effort=args.effort)
             return 0
 
         if args.command == "rename":
@@ -368,10 +371,11 @@ def main(argv: list[str] | None = None) -> int:
                 workers=workers, batch_size=args.batch_size,
                 dry_run=args.dry_run, auto_approve_all=args.auto_approve_all,
                 limit=args.limit,
+                reanalyze_pending=args.reanalyze_pending,
             )
             if not args.dry_run and not args.no_review and pending > 0 and sys.stdin.isatty() and not STOP_EVENT.is_set():
                 print()
-                run_review(target_dir, db)
+                run_review(target_dir, db, model=args.model, effort=args.effort)
             return 0
 
         if args.command == "run":
