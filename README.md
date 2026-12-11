@@ -1,6 +1,6 @@
 # meme-namer
 
-Single-file Python CLI that uses **Antigravity (`agy`)** + `ffmpeg` to turn a chaotic folder of downloaded memes (images, videos, GIFs, audio, PDFs) into instantly searchable files with universal Signal/mobile-friendly codecs.
+Stdlib-only Python CLI that uses **Antigravity (`agy`)** + `ffmpeg` to turn a chaotic folder of downloaded memes (images, videos, GIFs, audio, PDFs) into instantly searchable files with universal playback codecs.
 
 ## What it does
 
@@ -8,15 +8,16 @@ Single-file Python CLI that uses **Antigravity (`agy`)** + `ffmpeg` to turn a ch
 - **Smart approval gate:**
   - Scraped / hash / timestamp / camera filenames (`Video by ... [id]`, `no context memes - https...`, `02d88284...jpg`, `IMG_5762.webp`) are **auto-renamed immediately**.
   - Human-readable filenames are **queued for approval** (preserving useful words from your existing title) so you review them with `[y]es / [e]dit / [p]in / [k]eep / [s]kip / [A]pprove all`.
-- **Universal codec normalization** (Signal / iOS / Android friendly):
+- **Universal codec normalization** (universal playback):
   - Converts VP9-in-MP4, AV1, HEVC, `.webm`, `.mkv`, `.mov`, 10-bit/4:4:4 video, and Opus/MP3 video audio → **H.264 (`yuv420p`, High@4.1) + AAC `.mp4` (`+faststart`)** (lossless remux when already H.264/AAC).
   - **Explicit hardware encoder selection (no default):** you must choose `--encoder cpu|nvenc|vaapi|qsv` (`cpu` uses `libx264 -preset slow -crf 25` for best compression; `nvenc` uses NVIDIA GPU VBR/CQ + lookahead for speed).
   - **Size & bloat protection:** Automatic source-aware `-maxrate` cap prevents grainy AV1/VP9 clips from ballooning in size, matches mono vs. stereo audio cleanly (`64k` mono / `96k` stereo AAC), and reports exact before → after file size deltas.
   - Converts `.opus`/`.ogg`/`.mpa`/`.wma` audio → **`.mp3`**.
   - Converts static `.webp`/`.avif`/`.heic` → **`.png`** (if lossless) or **`.jpg`** (`--keep-webp` to skip); animated `.webp` → **`.mp4`**.
 - **Duplicate & re-encode deduplication:**
-  - Finds exact SHA-256 duplicates, same source `[id]` copies, and perceptual visual re-encodes (via `ffmpeg` 64-bit dHash + multi-frame video fingerprints).
-  - Ranks copies by resolution, codec-adjusted bitrate, audio presence, and lossless format, keeping the higher-quality copy and deleting the lossier duplicate (or moving to `_duplicates/` with `--quarantine`). If the higher-quality copy had a scraped name and the loser had a human name, it adopts the human name automatically.
+  - Finds exact SHA-256 duplicates, same source `[id]` copies, and perceptual visual re-encodes (via parallel CPU/VAAPI `ffmpeg` 64-bit dHash + multi-frame video fingerprints).
+  - **AI visual quality judge (default):** for non-exact duplicate groups, `agy` visually inspects the actual images (or native-resolution lossless PNG frames for videos) to verify they are truly the same meme (preventing false positives on same-template/different-caption memes) and picks whichever copy **actually looks sharper and cleaner** rather than blindly trusting inflated pixel dimensions or bloated re-encodes. Decisions are cached in SQLite so `--apply` reuses your dry-run verdicts instantly (`--no-ai` for heuristic-only mode, `--rejudge` to re-evaluate).
+  - Keeps the winning copy and deletes the redundant duplicate (or moves to `_duplicates/` with `--quarantine`). If the winner had a scraped name and the loser had a human name, it adopts the human name automatically.
 - **Deletable SQLite FTS5 cache:**
   - Stored at `~/.cache/meme-namer/cache.db` (respects `$XDG_CACHE_HOME`).
   - Stores full verbatim transcripts, OCR text, characters, settings, jokes, and undo history (`meme-namer search`, `meme-namer undo`).
@@ -55,8 +56,9 @@ meme-namer run ~/memes --encoder cpu -j 4              # full speed on CPU
 meme-namer run ~/memes --encoder nvenc                 # NVIDIA GPU
 
 # Run individual stages
-meme-namer dedupe ~/memes                              # dry-run duplicate report
-meme-namer dedupe ~/memes --apply                      # delete lossier duplicates
+meme-namer dedupe ~/memes                              # dry-run duplicate report (with AI visual quality audit)
+meme-namer dedupe ~/memes --no-ai                      # fast heuristic-only duplicate report (no agy calls)
+meme-namer dedupe ~/memes --apply                      # delete lossier duplicates (reuses cached AI verdicts)
 meme-namer dedupe ~/memes --apply --quarantine         # move losers to _duplicates/
 meme-namer transcode ~/memes --encoder cpu --low-priority  # background CPU transcode
 meme-namer transcode ~/memes --encoder cpu --crf 26 -j 2 --ffmpeg-threads 4 --nice 19 --ionice idle

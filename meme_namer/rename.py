@@ -1,0 +1,646 @@
+"""Antigravity (agy) multimodal analysis, searchable filename builder, and interactive approval reviewer."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import hashlib
+import json
+import re
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from . import (
+    AGY_DIRECT_MAX_BYTES,
+    AGY_NATIVE_EXTS,
+    AGY_TIMEOUT_SECONDS,
+    IGNORE_FILENAME,
+    MAX_FILENAME_BYTES,
+    RE_BRACKET_ID,
+    RE_WHITESPACE,
+    STOP_EVENT,
+    TARGET_STEM_BYTES,
+    get_ffmpeg_threads,
+    get_tmp_dir,
+)
+from .cache import CacheDB
+from .discovery import (
+    append_ignore_pattern,
+    classify_filename,
+    clean_text,
+    discover_files,
+    media_class,
+    unique_target_path,
+    utf8_truncate_words,
+)
+from .media import inspect_media
+
+AGY_BATCH_SCHEMA = json.dumps(
+    {
+        "type": "object",
+        "properties": {
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "exact_text": {
+                            "type": "string",
+                            "description": (
+                                "Meaningful visible captions, dialogue subtitles, tweets, or signs that are part of "
+                                "the meme/content verbatim. EXCLUDE boilerplate noise: copyright/fair-use disclaimers "
+                                "('I do not own...'), restoration/uploader credits, watermarks/handles, "
+                                "'Like/Share/Subscribe', phone status bars (carrier/time/battery), and generic UI "
+                                "chrome ('Follow', 'Reply to...'). Return empty string if only boilerplate text appears."
+                            ),
+                        },
+                        "audio_transcript": {
+                            "type": "string",
+                            "description": "Full verbatim spoken dialogue, lyrics, and notable sound effects (empty for silent images).",
+                        },
+                        "audio_keywords": {
+                            "type": "string",
+                            "description": "Most memorable spoken quote(s), song title + artist, or soundbite phrase someone would search for — keep complete iconic quotes intact (empty if silent).",
+                        },
+                        "characters": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "People, celebrities, fictional characters, animals, or archetypes shown.",
+                        },
+                        "setting": {
+                            "type": "string",
+                            "description": "Location, environment, and visual scene.",
+                        },
+                        "joke_or_template": {
+                            "type": "string",
+                            "description": "Name of the meme template and concise explanation of the joke/punchline.",
+                        },
+                        "keywords": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "High-value search keywords, synonyms, objects, emotions, references, and vibes.",
+                        },
+                    },
+                    "required": [
+                        "path",
+                        "exact_text",
+                        "audio_transcript",
+                        "audio_keywords",
+                        "characters",
+                        "setting",
+                        "joke_or_template",
+                        "keywords",
+                    ],
+                },
+            }
+        },
+        "required": ["items"],
+    },
+    separators=(",", ":"),
+)
+
+
+def _make_agy_preview(path: Path) -> Path | None:
+    """Create a small H.264/AAC .mp4 preview in cache tmp dir for oversized or non-native media."""
+    ext = path.suffix.lower()
+    mclass = media_class(path)
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return None
+
+    needs_preview = (size > AGY_DIRECT_MAX_BYTES) or (ext not in AGY_NATIVE_EXTS)
+    if not needs_preview:
+        return None
+
+    tmp_dir = get_tmp_dir()
+    tag = hashlib.sha1(str(path).encode("utf-8")).hexdigest()[:12]
+
+    if mclass == "video":
+        out = tmp_dir / f"preview_{tag}.mp4"
+        threads = get_ffmpeg_threads()
+        t_args = ["-threads", str(threads)] if threads else []
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(path),
+            "-t", "120",
+            *t_args,
+            "-vf", "scale='min(480,iw)':-2,fps=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "30", "-preset", "veryfast",
+            "-c:a", "aac", "-b:a", "64k", "-ac", "1", "-ar", "22050",
+            "-movflags", "+faststart",
+            str(out),
+        ]
+    elif mclass == "audio":
+        out = tmp_dir / f"preview_{tag}.mp3"
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(path),
+            "-t", "180",
+            "-vn", "-c:a", "libmp3lame", "-b:a", "64k", "-ac", "1",
+            str(out),
+        ]
+    elif mclass == "image":
+        out = tmp_dir / f"preview_{tag}.jpg"
+        cmd = [
+            "ffmpeg", "-y", "-v", "error",
+            "-i", str(path),
+            "-frames:v", "1",
+            "-vf", "scale='min(1280,iw)':-2",
+            "-q:v", "4",
+            str(out),
+        ]
+    else:
+        return None
+
+    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    if r.returncode == 0 and out.exists() and out.stat().st_size > 0:
+        return out
+    return None
+
+
+def analyze_batch_with_agy(
+    batch: list[tuple[Path, str]],
+    target_dir: Path,
+    model: str,
+    effort: str,
+) -> dict[Path, dict[str, Any]]:
+    """Invoke headless `agy --print --mode plan --json-schema` on a batch of (path, name_kind)."""
+    previews: dict[Path, Path] = {}
+    read_map: dict[str, Path] = {}
+    lines: list[str] = []
+
+    try:
+        for orig_path, name_kind in batch:
+            preview = _make_agy_preview(orig_path)
+            inspect_path = preview if preview else orig_path
+            if preview:
+                previews[orig_path] = preview
+            read_map[str(inspect_path)] = orig_path
+            read_map[str(orig_path)] = orig_path
+            hint = ""
+            if name_kind == "human":
+                clean_hint = RE_BRACKET_ID.sub("", orig_path.stem).strip()
+                if clean_hint:
+                    hint = f" (existing human filename hint: {clean_hint!r} — preserve useful context/terms from it)"
+            lines.append(f"- {inspect_path}{hint}")
+
+        prompt = (
+            "Call read_file in parallel on EVERY file listed below, inspect the visual content, on-screen text, "
+            "and audio/music/dialogue (if video/audio), and return JSON matching the schema.\n"
+            "Rules:\n"
+            "1. Do NOT modify or run commands on any files.\n"
+            "2. Set each item's `path` to the exact file path listed below.\n"
+            "3. `exact_text`: copy ONLY meaningful visible captions, subtitles, tweets, or signs that are part of the meme/joke verbatim. "
+            "OMIT boilerplate noise that nobody searches for: copyright/fair-use disclaimers ('I do not own the shown footage', 'All rights reserved'), "
+            "restoration/uploader credits, video watermarks or social handles (unless part of the joke), 'Like/Share/Subscribe' overlays, "
+            "phone status bars (carrier/time/battery), and generic app UI chrome ('Follow', 'Reply to...'). Leave empty if no meaningful text appears.\n"
+            "4. `audio_transcript`: transcribe spoken dialogue, recognizable song lyrics/title, and notable sound effects.\n"
+            "5. `audio_keywords`: concise searchable audio highlight — keep complete iconic quotes, song title + artist, or soundbite phrases intact.\n"
+            "6. `characters`, `setting`, `joke_or_template`, `keywords`: be specific and rich with searchable names, "
+            "shows/movies/games, locations, meme templates, emotions, and synonyms someone would type to find this meme.\n\n"
+            "Files:\n" + "\n".join(lines)
+        )
+
+        cmd = [
+            "agy",
+            "--print", prompt,
+            "--model", model,
+            "--effort", effort,
+            "--mode", "plan",
+            "--output-format", "json",
+            "--json-schema", AGY_BATCH_SCHEMA,
+        ]
+        if previews:
+            cmd.extend(["--add-dir", str(get_tmp_dir())])
+
+        r = subprocess.run(
+            cmd,
+            cwd=str(target_dir),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=AGY_TIMEOUT_SECONDS,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"agy exited {r.returncode}: {(r.stderr or r.stdout)[:400]}")
+
+        payload = json.loads(r.stdout)
+        structured = payload.get("structured_output")
+        if not structured and payload.get("response"):
+            structured = json.loads(payload["response"])
+        if not isinstance(structured, dict) or not isinstance(structured.get("items"), list):
+            raise RuntimeError(f"Unexpected agy response structure: {str(payload)[:300]}")
+
+        results: dict[Path, dict[str, Any]] = {}
+        for item in structured["items"]:
+            raw_p = str(item.get("path", "")).strip()
+            orig = read_map.get(raw_p)
+            if orig is None:
+                base = Path(raw_p).name
+                for k, v in read_map.items():
+                    if Path(k).name == base:
+                        orig = v
+                        break
+            if orig is not None:
+                results[orig] = item
+        return results
+    finally:
+        for preview in previews.values():
+            try:
+                preview.unlink()
+            except OSError:
+                pass
+
+
+def _filter_novel_words(text: str, seen_tokens: set[str]) -> str:
+    """Keep words/phrases from text while dropping words already present in seen_tokens."""
+    cleaned = clean_text(text)
+    if not cleaned:
+        return ""
+    kept: list[str] = []
+    novel_count = 0
+    for raw_tok in cleaned.split():
+        core = re.sub(r"^[^\w]+|[^\w]+$", "", raw_tok, flags=re.UNICODE).lower()
+        if not core:
+            continue
+        if core in seen_tokens:
+            continue
+        kept.append(raw_tok)
+        seen_tokens.add(core)
+        novel_count += 1
+    if novel_count == 0:
+        return ""
+    out = " ".join(kept)
+    out = re.sub(r"[()\[\]]+", "", out)
+    return RE_WHITESPACE.sub(" ", out).strip(" .,;-_")
+
+
+def build_searchable_filename(
+    analysis: dict[str, Any],
+    ext: str,
+    existing_human_stem: str | None = None,
+    max_stem_bytes: int = TARGET_STEM_BYTES,
+) -> str:
+    """Pack exact text, audio highlights, characters, setting, joke, and keywords into <=255-byte filename."""
+    ext_bytes = len(ext.encode("utf-8"))
+    budget = min(max_stem_bytes, MAX_FILENAME_BYTES - ext_bytes - 12)
+
+    seen: set[str] = set()
+    segments: list[str] = []
+
+    def _register_tokens(s: str) -> None:
+        for tok in re.findall(r"[\w']+", s.lower(), flags=re.UNICODE):
+            core = tok.strip("'_")
+            if core:
+                seen.add(core)
+
+    def _try_add(seg: str, cap: int | None = None) -> None:
+        nonlocal budget
+        seg = clean_text(seg)
+        if not seg or budget <= 4:
+            return
+        sep = " - " if segments else ""
+        avail = budget - len(sep.encode("utf-8"))
+        if avail <= 4:
+            return
+        limit = min(avail, cap) if cap else avail
+        piece = utf8_truncate_words(seg, limit)
+        if not piece:
+            return
+        segments.append(piece)
+        _register_tokens(piece)
+        budget -= len(sep.encode("utf-8")) + len(piece.encode("utf-8"))
+
+    # 1. Exact visible text verbatim (highest priority — up to 115 bytes so keywords still fit)
+    exact_text = clean_text(str(analysis.get("exact_text") or ""))
+    if exact_text:
+        _try_add(exact_text, cap=115)
+
+    # 2. Preserve existing human-written stem terms (strip scraper [id] tags so IDs don't pollute the name)
+    if existing_human_stem:
+        clean_existing = RE_BRACKET_ID.sub("", existing_human_stem).strip()
+        novel_existing = _filter_novel_words(clean_existing, set(seen))
+        if novel_existing:
+            _try_add(novel_existing, cap=65)
+
+    # 3. Characters / people
+    chars = analysis.get("characters") or []
+    if isinstance(chars, list):
+        char_str = " ".join(clean_text(str(c)) for c in chars if str(c).strip())
+        novel_chars = _filter_novel_words(char_str, set(seen))
+        if novel_chars:
+            _try_add(novel_chars, cap=55)
+
+    # 4. Audio highlights / transcript snippet (extra room when there's no on-screen text)
+    audio_kw = clean_text(str(analysis.get("audio_keywords") or ""))
+    audio_tr = clean_text(str(analysis.get("audio_transcript") or ""))
+    audio_piece = audio_kw or audio_tr
+    if audio_piece:
+        novel_audio = _filter_novel_words(audio_piece, set(seen))
+        if novel_audio:
+            _try_add(novel_audio, cap=95 if not exact_text else 75)
+
+    # 5. Joke/template + setting + keywords packed into remaining budget
+    kw_list = analysis.get("keywords") or []
+    kw_str = " ".join(clean_text(str(k)) for k in kw_list if str(k).strip()) if isinstance(kw_list, list) else ""
+    setting = clean_text(str(analysis.get("setting") or ""))
+    joke = clean_text(str(analysis.get("joke_or_template") or ""))
+
+    tail_bits: list[str] = []
+    for source in (kw_str, setting, joke):
+        if not source or budget <= 8:
+            continue
+        novel = _filter_novel_words(source, seen)
+        if novel:
+            tail_bits.append(novel)
+    if tail_bits:
+        _try_add(" ".join(tail_bits))
+
+    stem = " - ".join(segments).strip(" .,;-_")
+    if not stem:
+        stem = "unnamed meme"
+    stem = utf8_truncate_words(stem, MAX_FILENAME_BYTES - ext_bytes - 12)
+    return f"{stem}{ext}"
+
+
+def _chunk_batches(items: list[tuple[Path, str, str]], batch_size: int) -> list[list[tuple[Path, str, str]]]:
+    """Group small files into batches; keep large videos (>5MB) in single-file batches."""
+    small: list[tuple[Path, str, str]] = []
+    large: list[tuple[Path, str, str]] = []
+    for it in items:
+        p = it[0]
+        try:
+            sz = p.stat().st_size
+        except OSError:
+            sz = 0
+        if media_class(p) == "video" and sz > 5 * 1024 * 1024:
+            large.append(it)
+        else:
+            small.append(it)
+
+    batches: list[list[tuple[Path, str, str]]] = []
+    bs = max(1, batch_size)
+    for i in range(0, len(small), bs):
+        batches.append(small[i : i + bs])
+    for it in large:
+        batches.append([it])
+    return batches
+
+
+def run_rename(
+    target_dir: Path,
+    db: CacheDB,
+    recursive: bool,
+    patterns: list[str],
+    model: str,
+    effort: str,
+    workers: int,
+    batch_size: int,
+    dry_run: bool,
+    auto_approve_all: bool,
+    limit: int | None,
+) -> tuple[int, int, int]:
+    """Analyze uncached files with agy, auto-rename scraped files, queue human-named files."""
+    files = discover_files(target_dir, recursive, patterns)
+    if not files:
+        print("No eligible media files found.")
+        return (0, 0, 0)
+
+    to_process: list[tuple[Path, str, str]] = []
+    already_done = 0
+    already_pending = 0
+
+    for p in files:
+        try:
+            sha, _, _ = inspect_media(p, db, need_dhash=False)
+        except OSError:
+            continue
+        existing = db.get_file(sha)
+        if existing:
+            st = existing["status"]
+            if st in {"renamed", "kept"}:
+                if existing["current_path"] != str(p):
+                    db.update_status_and_path(sha, st, p)
+                already_done += 1
+                continue
+            if st == "pending_approval":
+                if existing["current_path"] != str(p):
+                    db.update_status_and_path(sha, st, p)
+                already_pending += 1
+                continue
+        kind = classify_filename(p.name)
+        to_process.append((p, sha, kind))
+        if limit is not None and len(to_process) >= limit:
+            break
+
+    print(
+        f"[rename] {len(files)} eligible | {already_done} already processed | "
+        f"{already_pending} pending approval | {len(to_process)} to analyze with {model} ({effort})"
+    )
+    if not to_process:
+        return (0, already_pending, 0)
+
+    batches = _chunk_batches(to_process, batch_size)
+    auto_renamed = 0
+    queued_approval = 0
+    errors = 0
+    processed = 0
+    lock = threading.Lock()
+    start_ts = time.time()
+
+    def _handle_result(p: Path, sha: str, kind: str, analysis: dict[str, Any]) -> None:
+        nonlocal auto_renamed, queued_approval, processed
+        existing_hint = p.stem if kind == "human" else None
+        proposed = build_searchable_filename(analysis, p.suffix.lower(), existing_human_stem=existing_hint)
+        st = p.stat()
+
+        rec = {
+            "sha256": sha,
+            "original_path": str(p),
+            "current_path": str(p),
+            "dir_path": str(p.parent),
+            "file_size": st.st_size,
+            "mtime": st.st_mtime,
+            "name_kind": kind,
+            "status": "pending_approval",
+            "model": model,
+            "effort": effort,
+            "exact_text": str(analysis.get("exact_text") or ""),
+            "audio_transcript": str(analysis.get("audio_transcript") or ""),
+            "audio_keywords": str(analysis.get("audio_keywords") or ""),
+            "characters": ", ".join(str(x) for x in (analysis.get("characters") or [])),
+            "setting": str(analysis.get("setting") or ""),
+            "joke_or_template": str(analysis.get("joke_or_template") or ""),
+            "keywords": ", ".join(str(x) for x in (analysis.get("keywords") or [])),
+            "proposed_name": proposed,
+        }
+
+        should_auto = (kind == "scraped") or auto_approve_all
+        if should_auto:
+            if dry_run:
+                with lock:
+                    processed += 1
+                    auto_renamed += 1
+                    print(f"  [{processed}/{len(to_process)}] DRY-RUN AUTO   {p.name}\n      -> {proposed}")
+                return
+            with lock:
+                dest = unique_target_path(p.with_name(proposed), sha256_hint=sha)
+                if dest != p:
+                    p.rename(dest)
+                    db.record_history(sha, p, dest, "auto_rename")
+                rec["current_path"] = str(dest)
+                rec["status"] = "renamed"
+                db.upsert_file(rec)
+                processed += 1
+                auto_renamed += 1
+                elapsed = max(time.time() - start_ts, 0.1)
+                rate = processed / elapsed
+                eta = (len(to_process) - processed) / rate if rate > 0 else 0
+                print(
+                    f"  [{processed}/{len(to_process)} | ETA {eta/60:.1f}m] AUTO   {p.name}\n"
+                    f"      -> {dest.name}"
+                )
+        else:
+            if not dry_run:
+                db.upsert_file(rec)
+            with lock:
+                processed += 1
+                queued_approval += 1
+                tag = "DRY-RUN REVIEW" if dry_run else "QUEUED REVIEW "
+                print(f"  [{processed}/{len(to_process)}] {tag} {p.name}\n      ?> {proposed}")
+
+    def _process_batch(batch: list[tuple[Path, str, str]]) -> None:
+        nonlocal errors
+        if STOP_EVENT.is_set():
+            return
+        agy_input = [(p, kind) for p, _, kind in batch]
+        results: dict[Path, dict[str, Any]] = {}
+        try:
+            results = analyze_batch_with_agy(agy_input, target_dir, model, effort)
+        except Exception as exc:
+            print(f"  [!] Batch call failed ({len(batch)} files): {exc}", file=sys.stderr)
+
+        for p, sha, kind in batch:
+            if STOP_EVENT.is_set():
+                return
+            if p not in results:
+                try:
+                    single = analyze_batch_with_agy([(p, kind)], target_dir, model, effort)
+                    if p in single:
+                        results[p] = single[p]
+                except Exception as exc:
+                    with lock:
+                        errors += 1
+                        print(f"  [!] Failed {p.name}: {exc}", file=sys.stderr)
+                    continue
+            if p in results:
+                try:
+                    _handle_result(p, sha, kind, results[p])
+                except Exception as exc:
+                    with lock:
+                        errors += 1
+                        print(f"  [!] Rename failed for {p.name}: {exc}", file=sys.stderr)
+            else:
+                with lock:
+                    errors += 1
+                    print(f"  [!] No analysis returned for {p.name}", file=sys.stderr)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = [ex.submit(_process_batch, b) for b in batches]
+        for f in concurrent.futures.as_completed(futs):
+            f.result()
+
+    total_pending = already_pending + queued_approval
+    print(
+        f"\n[rename] Done: {auto_renamed} auto-renamed, {queued_approval} newly queued for approval "
+        f"({total_pending} total pending), {errors} errors."
+    )
+    return (auto_renamed, total_pending, errors)
+
+
+def run_review(target_dir: Path, db: CacheDB) -> int:
+    pending = db.list_pending(target_dir)
+    if not pending:
+        print("[review] No human-named files pending approval.")
+        return 0
+
+    print(f"[review] {len(pending)} human-named file(s) awaiting approval.")
+    print("  Commands: [y]es rename | [e]dit | [p]in (keep & add to .meme-namer-ignore) | [k]eep (once) | [s]kip | [A]pprove all | [q]uit\n")
+    approved = 0
+    approve_all = False
+
+    for idx, row in enumerate(pending, 1):
+        cur = Path(row["current_path"])
+        if not cur.exists():
+            db.update_status_and_path(row["sha256"], "missing", cur)
+            continue
+        proposed = row["proposed_name"]
+        print(f"({idx}/{len(pending)})")
+        print(f"  CURRENT : {cur.name}")
+        print(f"  PROPOSED: {proposed}")
+        if row["exact_text"]:
+            print(f"  TEXT    : {row['exact_text'][:140]}")
+        if row["audio_keywords"]:
+            print(f"  AUDIO   : {row['audio_keywords'][:140]}")
+
+        if approve_all:
+            choice = "y"
+        else:
+            try:
+                choice = input("  Action [y/e/p/k/s/A/q] (default y): ").strip() or "y"
+            except (EOFError, KeyboardInterrupt):
+                print("\n[review] Stopped.")
+                break
+
+        if choice == "q":
+            break
+        if choice == "A":
+            approve_all = True
+            choice = "y"
+
+        if choice == "y":
+            dest = unique_target_path(cur.with_name(proposed), sha256_hint=row["sha256"])
+            if dest != cur:
+                cur.rename(dest)
+                db.record_history(row["sha256"], cur, dest, "approved_rename")
+            db.update_status_and_path(row["sha256"], "renamed", dest, proposed_name=dest.name)
+            approved += 1
+            print(f"  -> Renamed to: {dest.name}\n")
+        elif choice == "e":
+            try:
+                custom = input(f"  New filename (blank to keep extension {cur.suffix}): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\n[review] Stopped.")
+                break
+            if not custom:
+                print("  -> Skipped.\n")
+                continue
+            if not custom.lower().endswith(cur.suffix.lower()):
+                custom = f"{clean_text(custom)}{cur.suffix.lower()}"
+            else:
+                stem_part = clean_text(Path(custom).stem)
+                custom = f"{stem_part}{Path(custom).suffix.lower()}"
+            dest = unique_target_path(cur.with_name(custom), sha256_hint=row["sha256"])
+            if dest != cur:
+                cur.rename(dest)
+                db.record_history(row["sha256"], cur, dest, "edited_rename")
+            db.update_status_and_path(row["sha256"], "renamed", dest, proposed_name=dest.name)
+            approved += 1
+            print(f"  -> Renamed to: {dest.name}\n")
+        elif choice == "p":
+            append_ignore_pattern(target_dir, cur.name)
+            db.update_status_and_path(row["sha256"], "kept", cur)
+            print(f"  -> Pinned in {IGNORE_FILENAME} and kept.\n")
+        elif choice == "k":
+            db.update_status_and_path(row["sha256"], "kept", cur)
+            print("  -> Kept original name.\n")
+        else:
+            print("  -> Skipped (remains pending).\n")
+
+    print(f"[review] Approved {approved} rename(s).")
+    return approved
