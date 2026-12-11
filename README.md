@@ -4,7 +4,7 @@ Stdlib-only Python CLI that uses **Antigravity (`agy`)** + `ffmpeg` to turn a ch
 
 ## What it does
 
-- **Multimodal keyword + verbatim text renaming** via `agy --print` (default `gemini-4-neon-low`, `--effort low`): extracts exact on-screen captions, spoken audio/lyrics/soundbites, characters, setting, meme template, and search keywords, packing them cleanly within Linux's 255-byte filename limit.
+- **Multimodal keyword-based renaming** via `agy --print` (default `gemini-4-hydrogen-medium`, `--effort medium`): extracts dense, deduplicated search keywords & punchline phrases (plus full verbatim captions, audio transcripts, characters, and templates indexed in SQLite FTS5), packed cleanly within Linux's 255-byte filename limit.
 - **Smart approval gate:**
   - Scraped / hash / timestamp / camera filenames (`Video by ... [id]`, `no context memes - https...`, `02d88284...jpg`, `IMG_5762.webp`) are **auto-renamed immediately**.
   - Human-readable filenames are **queued for approval** (preserving useful words from your existing title) so you review them with `[y]es / [e]dit / [p]in / [k]eep / [s]kip / [A]pprove all`.

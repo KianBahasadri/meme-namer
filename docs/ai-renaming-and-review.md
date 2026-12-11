@@ -4,7 +4,7 @@ Multimodal meme analysis, filename construction, and interactive approval live i
 
 ## Multimodal Analysis via `agy`
 
-- Defaults: `DEFAULT_MODEL = "gemini-4-neon-low"`, `DEFAULT_EFFORT = "low"`, `DEFAULT_BATCH_SIZE = 4`, `AGY_TIMEOUT_SECONDS = 240`.
+- Defaults: `DEFAULT_MODEL = "gemini-4-hydrogen-medium"`, `DEFAULT_EFFORT = "medium"`, `DEFAULT_BATCH_SIZE = 4`, `AGY_TIMEOUT_SECONDS = 240`.
 - `run_rename()` skips files whose SHA-256 already exists in `files` with status `renamed`, `kept`, or `pending_approval` (syncing `current_path` if moved externally) and stops after `--limit N` uncached files if set.
   - `--reanalyze {filename,full}` targets all already-analyzed files (both `renamed` and `pending_approval`, skipping `kept` and uncached files):
     - `filename`: fast text-only `audit_filenames_with_agy()` pass in batches of 25 (`AUDIT_BATCH_SIZE`, `AGY_AUDIT_SCHEMA`) auditing `current_path.name` for `renamed` files and `proposed_name` for `pending_approval` files, then running fresh multimodal re-analysis only on flagged violators (`--dry-run` stops after reporting violations).
@@ -17,20 +17,15 @@ Multimodal meme analysis, filename construction, and interactive approval live i
   - Image: 1 frame, max 1280px wide, JPEG `-q:v 4` (`.jpg`, `timeout=120`).
   - Temp previews are always unlinked in `finally:`.
 - **Subprocess call**: invokes `agy --print <prompt> --model <model> --effort <effort> --mode plan --output-format json --json-schema AGY_BATCH_SCHEMA` (adding `--add-dir <tmp_dir>` when previews exist, `cwd=target_dir`, `timeout=240`), passing each file's `existing_filename` (or pre-rename `original_path` name during `--reanalyze`).
-- **Schema (`AGY_BATCH_SCHEMA`)**: returns `{items: [{path, is_human_filename, useful_filename_terms, exact_text, audio_transcript, audio_keywords, characters[], setting, joke_or_template, keywords[]}]}`. Gemini decides directly whether `existing_filename` is a real human title (`is_human_filename`) and extracts only meaningful words (`useful_filename_terms`, omitting random/base64/platform IDs, timestamps, URLs, and handles). `exact_text` omits boilerplate noise (copyright/fair-use disclaimers, restoration/uploader credits, watermarks, Like/Share/Subscribe overlays, phone status bars, generic UI chrome, post timestamps/engagement counts, generic news/link-preview domain headers unless part of the joke, and random/unknown social handles unless the author is notable or part of the joke); `characters` omits tiny profile-picture avatars and generic `"Twitter user"`/`"TikTok user"`/`"Facebook commenter"` placeholders. Items missed in a batch call are retried individually once.
+- **Schema (`AGY_BATCH_SCHEMA`)**: returns `{items: [{path, is_human_filename, filename_keywords[], exact_text, audio_transcript, audio_keywords, characters[], setting, joke_or_template}]}`. Gemini decides directly whether `existing_filename` is a real human title (`is_human_filename`) and produces a dense, non-redundant `filename_keywords` list (covering setup + punchline keywords from the entire meme, short iconic quotes/song/artist, depicted characters & franchise, template/vibes, and useful non-duplicate words from `existing_filename` — omitting filler sentences, repeats, typos of existing words, near-duplicates like `tweet` + `Twitter`, random/platform IDs, boilerplate, timestamps, engagement counts, generic link-preview domains, unknown handles, and pfp avatar/`"Twitter user"` filler). Full verbatim `exact_text` and `audio_transcript` are still stored in SQLite FTS5 for `meme-namer search` and `review` context. Items missed in a batch call are retried individually once.
 
 ## Searchable Filename Assembly (`build_searchable_filename`)
 
-Packs analysis fields into a UTF-8-safe filename within Linux's 255-byte limit (`MAX_FILENAME_BYTES = 255`, `TARGET_STEM_BYTES = 240`, reserving 12 bytes + extension for collision suffixes).
+Packs `filename_keywords` into a dense, zero-repeat, UTF-8-safe filename within Linux's 255-byte limit (`MAX_FILENAME_BYTES = 255`, `TARGET_STEM_BYTES = 240`, reserving 12 bytes + extension for collision suffixes).
 
-1. Normalizes text with NFKC, strips newlines/illegal filesystem chars (`RE_ILLEGAL_CHARS`), and deduplicates tokens across segments (`_filter_novel_words`) so words are not repeated.
-2. Segments are joined by `" - "` in priority order with per-segment byte caps:
-   1. `exact_text` verbatim (cap 115 bytes)
-   2. `useful_filename_terms` extracted by the model from `existing_filename` (cap 65 bytes)
-   3. `characters` (cap 55 bytes)
-   4. `audio_keywords` or `audio_transcript` (cap 95 bytes when `exact_text` is empty, else 75 bytes)
-   5. Remaining budget packed with novel words from `keywords`, `setting`, and `joke_or_template`.
-3. Fallback stem is `"unnamed meme"`. `utf8_truncate_words()` trims cleanly on word/UTF-8 boundaries.
+1. Normalizes text with NFKC and strips newlines/illegal filesystem chars (`RE_ILLEGAL_CHARS`) and outer punctuation.
+2. Deduplicates tokens deterministically (`_norm_token` / `_subtokens`) across case, simple plurals/possessives, and hyphenated compounds (e.g. dropping `Kaguya-sama` after `Kaguya`) so words are never repeated.
+3. Joins surviving keywords with spaces up to the byte budget (falling back to `exact_text`/`audio`/`characters`/`joke_or_template`/`setting` only if `filename_keywords` is empty, or `"unnamed meme"`). `utf8_truncate_words()` trims cleanly on word/UTF-8 boundaries.
 4. `unique_target_path()` resolves collisions by appending ` [<sha256[:6]>]`, then ` (2)`, ` (3)`, etc., re-truncating the stem to stay ≤ 255 bytes.
 
 ## Approval Gate & Interactive `review`

@@ -14,8 +14,8 @@ from pathlib import Path
 from typing import Any
 
 VERSION = "0.1.0"
-DEFAULT_MODEL = "gemini-4-neon-low"
-DEFAULT_EFFORT = "low"
+DEFAULT_MODEL = "gemini-4-hydrogen-medium"
+DEFAULT_EFFORT = "medium"
 DEFAULT_WORKERS = 4
 DEFAULT_DEDUPE_WORKERS = min(os.cpu_count() or 4, 32)
 DEFAULT_BATCH_SIZE = 4

@@ -62,13 +62,21 @@ AGY_BATCH_SCHEMA = json.dumps(
                                 "or generic ('video.mp4')."
                             ),
                         },
-                        "useful_filename_terms": {
-                            "type": "string",
+                        "filename_keywords": {
+                            "type": "array",
+                            "items": {"type": "string"},
                             "description": (
-                                "ONLY meaningful human-written words from the existing filename worth keeping in the "
-                                "new name. MUST OMIT all random/hash/base64 IDs ('FLAZHTxXwAQJ-ni'), YouTube/Reddit/Twitter "
-                                "IDs ('[V4A37PDduls]', '-v0-dgot0w3rjy391'), timestamps, app prefixes, URLs, and handles. "
-                                "Return empty string if the existing filename has no meaningful human words."
+                                "Ordered list of high-signal, NON-REDUNDANT search keywords and short memorable phrases "
+                                "that directly form the meme's filename (most important first, aiming for ~160-230 bytes total). "
+                                "Use a dense KEYWORD-BASED style, NOT long verbose sentences that waste bytes on filler words or "
+                                "cut off the punchline. Cover: core caption/punchline keywords from the WHOLE meme (including the "
+                                "ending/punchline!), short iconic quotes or song title + artist, depicted characters and their "
+                                "show/movie/game/franchise, meme template/joke, setting/vibes, and any useful non-duplicate words "
+                                "from existing_filename. STRICTLY NO REPEATS OR REDUNDANCY: never repeat a word or root across items "
+                                "(e.g. NOT 'Kaguya-sama' twice, NOT 'broccoli' twice or typo 'brocolli' alongside 'broccoli', "
+                                "NOT both 'tweet' and 'Twitter', NOT both display name and redundant @handle). MUST OMIT random/base64/"
+                                "platform IDs, timestamps, engagement counts, URLs, boilerplate disclaimers/credits/watermarks, "
+                                "generic link-preview domains, unknown handles, and tiny pfp avatars / 'Twitter user' filler."
                             ),
                         },
                         "exact_text": {
@@ -111,23 +119,17 @@ AGY_BATCH_SCHEMA = json.dumps(
                             "type": "string",
                             "description": "Name of the meme template and concise explanation of the joke/punchline.",
                         },
-                        "keywords": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": "High-value search keywords, synonyms, objects, emotions, references, and vibes.",
-                        },
                     },
                     "required": [
                         "path",
                         "is_human_filename",
-                        "useful_filename_terms",
+                        "filename_keywords",
                         "exact_text",
                         "audio_transcript",
                         "audio_keywords",
                         "characters",
                         "setting",
                         "joke_or_template",
-                        "keywords",
                     ],
                 },
             }
@@ -256,7 +258,9 @@ def audit_filenames_with_agy(
         "'Facebook commenter', 'Reddit commenter', or a character clearly pulled only from a poster's pfp).\n"
         "4. Raw scraper/platform/4chan/random base64url IDs leaked into the title (e.g., Twitter media IDs like 'FLAZHTxXwAQJ-ni', "
         "Reddit '-v0-dgot0w3rjy391', YouTube IDs like 'V4A37PDduls', 4chan 'Anonymous (ID ...)' / 'No.362050242', or snowflake IDs).\n"
-        "5. Meaningful caption/punchline obviously cut off mid-thought because noise above wasted space.\n\n"
+        "5. Verbose sentence-style text cut off mid-thought (especially when it drops the punchline), OR glaringly "
+        "redundant/repeated words or phrases (e.g. a character/show/word appearing multiple times like 'Kaguya-sama' "
+        "twice, 'broccoli'/'brocolli' repeated, or redundant pairs like 'tweet Twitter').\n\n"
         "Return an entry for EVERY ID below with `path` set to the exact ID (e.g. 'f1'), boolean `violates`, and concise `reason`.\n\n"
         "Candidates:\n" + "\n".join(lines)
     )
@@ -323,25 +327,32 @@ def analyze_batch_with_agy(
             "Rules:\n"
             "1. Do NOT modify or run commands on any files.\n"
             "2. Set each item's `path` to the exact file path listed below.\n"
-            "3. `is_human_filename` & `useful_filename_terms`: inspect `existing_filename`. "
-            "Set `is_human_filename=true` ONLY if it has a real human-written title; set `false` for random/base64/hash/numeric IDs "
-            "(like 'FLAZHTxXwAQJ-ni.png', '02d88284...jpg', '9h3lba7gphx41.webp'), camera/app names ('IMG_...', 'signal-2025-...', "
-            "'Screenshot_...', 'SnapInsta.to_...', 'unknown-10'), repost dumps ('Video by ...', 't.co/...', 'chaotic memes - Real [...]'), "
-            "or generic names ('video.mp4'). Put ONLY genuine human title words into `useful_filename_terms` — NEVER include random IDs, "
-            "YouTube/Reddit/Twitter IDs ('[V4A37PDduls]', '-v0-dgot0w3rjy391'), timestamps, handles, or URLs (use '' if none).\n"
-            "4. `exact_text`: copy ONLY meaningful visible captions, subtitles, tweets, or signs that are part of the meme/joke verbatim. "
-            "OMIT boilerplate noise that nobody searches for: copyright/fair-use disclaimers ('I do not own the shown footage', 'All rights reserved'), "
+            "3. `is_human_filename`: inspect `existing_filename`. Set `true` ONLY if it has a real human-written title; "
+            "set `false` for random/base64/hash/numeric IDs (like 'FLAZHTxXwAQJ-ni.png', '02d88284...jpg', '9h3lba7gphx41.webp'), "
+            "camera/app names ('IMG_...', 'signal-2025-...', 'Screenshot_...', 'SnapInsta.to_...', 'unknown-10'), "
+            "repost dumps ('Video by ...', 't.co/...', 'chaotic memes - Real [...]'), or generic names ('video.mp4').\n"
+            "4. `filename_keywords`: craft an ordered list of dense, UNIQUE search keywords and short punchline phrases "
+            "that will be joined directly into the filename (~160-230 bytes total). Think KEYWORD-BASED, not full sentences: "
+            "distill long text/tweets into the memorable setup + PUNCHLINE words from the ENTIRE meme (never waste space on "
+            "filler words like 'if an individual has' or cut off the punchline!). Keep short iconic quotes intact, include "
+            "spoken catchphrases / song title + artist, depicted characters + show/movie/game, meme template, setting/vibes, "
+            "and any genuinely useful non-duplicate words from `existing_filename` (skipping typos of words already included "
+            "like 'brocolli' when 'broccoli' is present, and NEVER including random/platform IDs, URLs, timestamps, or handles). "
+            "ZERO REPEATS & ZERO REDUNDANCY: never repeat a word/name/root across entries (e.g., NOT 'Kaguya-sama' twice, "
+            "NOT both 'tweet' and 'Twitter', NOT both 'Elon Musk' and '@elonmusk').\n"
+            "5. `exact_text`: full meaningful visible captions, subtitles, tweets, or signs verbatim (for SQLite search). "
+            "OMIT boilerplate noise: copyright/fair-use disclaimers ('I do not own the shown footage', 'All rights reserved'), "
             "restoration/uploader credits, video watermarks, 'Like/Share/Subscribe' overlays, phone status bars (carrier/time/battery), "
-            "generic app UI chrome ('Follow', 'Reply to...', 'Haha'), post dates/timestamps ('Jun 5', '4:16 PM', '13 h'), engagement counts ('20.5k', '5 Awards'), "
-            "generic news/link-preview domain headers ('UNILAD.CO.UK', 'DAILYMAIL.CO.UK' unless the outlet itself is part of the joke like The Onion), "
-            "and unknown/random social media usernames/display names (ONLY keep an author's name/handle if they are a notable public figure, brand, or iconic account "
-            "like Elon Musk, Donald Trump, dril, etc., or if the username itself is part of the joke). Leave empty if no meaningful text appears.\n"
-            "5. `audio_transcript`: transcribe spoken dialogue, recognizable song lyrics/title, and notable sound effects.\n"
-            "6. `audio_keywords`: concise searchable audio highlight — keep complete iconic quotes, song title + artist, or soundbite phrases intact.\n"
-            "7. `characters`: list only people, celebrities, fictional characters, or animals actually depicted in the meme — "
+            "generic app UI chrome ('Follow', 'Reply to...', 'Haha'), post dates/timestamps ('Jun 5', '4:16 PM', '13 h'), "
+            "engagement counts ('20.5k', '5 Awards'), generic news/link-preview domain headers ('UNILAD.CO.UK', 'DAILYMAIL.CO.UK' "
+            "unless the outlet itself is part of the joke like The Onion), and unknown/random social media usernames/handles "
+            "(ONLY keep an author if they are a notable public figure, brand, or iconic account like Elon Musk/Donald Trump/dril, "
+            "or if the username is part of the joke). Leave empty if no meaningful text appears.\n"
+            "6. `audio_transcript`: full spoken dialogue, recognizable song lyrics/title, and notable sound effects.\n"
+            "7. `audio_keywords`: concise searchable audio highlight (iconic quote, song title + artist, or soundbite).\n"
+            "8. `characters`: people, celebrities, fictional characters, or animals actually depicted in the meme — "
             "OMIT tiny social-media profile-picture avatars and generic filler like 'Twitter user' or 'TikTok user' unless the avatar is part of the joke.\n"
-            "8. `setting`, `joke_or_template`, `keywords`: be specific and rich with searchable names, "
-            "shows/movies/games, locations, meme templates, emotions, and synonyms someone would type to find this meme.\n\n"
+            "9. `setting` & `joke_or_template`: specific location/scene and concise explanation of the meme template/joke.\n\n"
             "Files:\n" + "\n".join(lines)
         )
 
@@ -396,27 +407,24 @@ def analyze_batch_with_agy(
                 pass
 
 
-def _filter_novel_words(text: str, seen_tokens: set[str]) -> str:
-    """Keep words/phrases from text while dropping words already present in seen_tokens."""
-    cleaned = clean_text(text)
-    if not cleaned:
-        return ""
-    kept: list[str] = []
-    novel_count = 0
-    for raw_tok in cleaned.split():
-        core = re.sub(r"^[^\w]+|[^\w]+$", "", raw_tok, flags=re.UNICODE).lower()
-        if not core:
-            continue
-        if core in seen_tokens:
-            continue
-        kept.append(raw_tok)
-        seen_tokens.add(core)
-        novel_count += 1
-    if novel_count == 0:
-        return ""
-    out = " ".join(kept)
-    out = re.sub(r"[()\[\]]+", "", out)
-    return RE_WHITESPACE.sub(" ", out).strip(" .,;-_")
+def _norm_token(word: str) -> str:
+    """Normalize a word for deduplication (casefold, strip possessives and simple plurals)."""
+    w = word.casefold().strip("'_-")
+    if w.endswith("'s") and len(w) > 3:
+        w = w[:-2]
+    elif len(w) >= 4 and w.endswith("s") and not w.endswith(("ss", "us", "is", "oes", "news")):
+        w = w[:-1]
+    return w
+
+
+def _subtokens(raw_tok: str) -> list[str]:
+    """Split a raw token (including hyphenated compounds like 'Kaguya-sama') into normalized parts."""
+    parts: list[str] = []
+    for part in re.findall(r"[\w']+", raw_tok, flags=re.UNICODE):
+        norm = _norm_token(part)
+        if norm:
+            parts.append(norm)
+    return parts
 
 
 def build_searchable_filename(
@@ -424,82 +432,60 @@ def build_searchable_filename(
     ext: str,
     max_stem_bytes: int = TARGET_STEM_BYTES,
 ) -> str:
-    """Pack exact text, useful existing title terms, audio highlights, characters, setting, joke, and keywords into <=255B."""
+    """Build a dense, deduplicated, keyword-based UTF-8 filename within Linux's 255-byte limit."""
     ext_bytes = len(ext.encode("utf-8"))
     budget = min(max_stem_bytes, MAX_FILENAME_BYTES - ext_bytes - 12)
 
+    raw_items = analysis.get("filename_keywords")
+    sources: list[str] = []
+    if isinstance(raw_items, list):
+        sources.extend(str(x) for x in raw_items if str(x).strip())
+    elif isinstance(raw_items, str) and raw_items.strip():
+        sources.append(raw_items)
+
+    # Fallback only if the model returned an empty filename_keywords list
+    if not sources:
+        for key in ("exact_text", "audio_keywords", "audio_transcript", "characters", "joke_or_template", "setting"):
+            val = analysis.get(key)
+            if isinstance(val, list):
+                sources.extend(str(x) for x in val if str(x).strip())
+            elif isinstance(val, str) and val.strip():
+                sources.append(val)
+
     seen: set[str] = set()
-    segments: list[str] = []
+    kept_tokens: list[str] = []
+    used_bytes = 0
 
-    def _register_tokens(s: str) -> None:
-        for tok in re.findall(r"[\w']+", s.lower(), flags=re.UNICODE):
-            core = tok.strip("'_")
-            if core:
-                seen.add(core)
-
-    def _try_add(seg: str, cap: int | None = None) -> None:
-        nonlocal budget
-        seg = clean_text(seg)
-        if not seg or budget <= 4:
-            return
-        sep = " - " if segments else ""
-        avail = budget - len(sep.encode("utf-8"))
-        if avail <= 4:
-            return
-        limit = min(avail, cap) if cap else avail
-        piece = utf8_truncate_words(seg, limit)
-        if not piece:
-            return
-        segments.append(piece)
-        _register_tokens(piece)
-        budget -= len(sep.encode("utf-8")) + len(piece.encode("utf-8"))
-
-    # 1. Exact visible text verbatim (highest priority — up to 115 bytes so keywords still fit)
-    exact_text = clean_text(str(analysis.get("exact_text") or ""))
-    if exact_text:
-        _try_add(exact_text, cap=115)
-
-    # 2. Meaningful human title terms extracted by the model from existing_filename (no gibberish IDs)
-    useful_terms = clean_text(str(analysis.get("useful_filename_terms") or ""))
-    if useful_terms:
-        novel_existing = _filter_novel_words(useful_terms, set(seen))
-        if novel_existing:
-            _try_add(novel_existing, cap=65)
-
-    # 3. Characters / people
-    chars = analysis.get("characters") or []
-    if isinstance(chars, list):
-        char_str = " ".join(clean_text(str(c)) for c in chars if str(c).strip())
-        novel_chars = _filter_novel_words(char_str, set(seen))
-        if novel_chars:
-            _try_add(novel_chars, cap=55)
-
-    # 4. Audio highlights / transcript snippet (extra room when there's no on-screen text)
-    audio_kw = clean_text(str(analysis.get("audio_keywords") or ""))
-    audio_tr = clean_text(str(analysis.get("audio_transcript") or ""))
-    audio_piece = audio_kw or audio_tr
-    if audio_piece:
-        novel_audio = _filter_novel_words(audio_piece, set(seen))
-        if novel_audio:
-            _try_add(novel_audio, cap=95 if not exact_text else 75)
-
-    # 5. Joke/template + setting + keywords packed into remaining budget
-    kw_list = analysis.get("keywords") or []
-    kw_str = " ".join(clean_text(str(k)) for k in kw_list if str(k).strip()) if isinstance(kw_list, list) else ""
-    setting = clean_text(str(analysis.get("setting") or ""))
-    joke = clean_text(str(analysis.get("joke_or_template") or ""))
-
-    tail_bits: list[str] = []
-    for source in (kw_str, setting, joke):
-        if not source or budget <= 8:
+    full = False
+    for src in sources:
+        if full:
+            break
+        cleaned = clean_text(src)
+        if not cleaned:
             continue
-        novel = _filter_novel_words(source, seen)
-        if novel:
-            tail_bits.append(novel)
-    if tail_bits:
-        _try_add(" ".join(tail_bits))
+        for raw_tok in cleaned.split():
+            tok = raw_tok.strip(".,;:!?()[]\"'—–-")
+            if not tok:
+                continue
+            parts = _subtokens(tok)
+            if not parts:
+                continue
+            # Drop exact/plural/case repeats and redundant hyphenated compounds (e.g. 'Kaguya-sama' after 'Kaguya')
+            if all(p in seen for p in parts):
+                continue
+            if len(parts) > 1 and any(len(p) >= 4 and p in seen for p in parts) and all(
+                p in seen or len(p) <= 4 for p in parts
+            ):
+                continue
+            add_bytes = len(tok.encode("utf-8")) + (1 if kept_tokens else 0)
+            if used_bytes + add_bytes > budget:
+                full = True
+                break
+            kept_tokens.append(tok)
+            seen.update(parts)
+            used_bytes += add_bytes
 
-    stem = " - ".join(segments).strip(" .,;-_")
+    stem = " ".join(kept_tokens).strip(" .,;-_")
     if not stem:
         stem = "unnamed meme"
     stem = utf8_truncate_words(stem, MAX_FILENAME_BYTES - ext_bytes - 12)
@@ -707,7 +693,7 @@ def run_rename(
                 "characters": ", ".join(str(x) for x in (analysis.get("characters") or [])),
                 "setting": str(analysis.get("setting") or ""),
                 "joke_or_template": str(analysis.get("joke_or_template") or ""),
-                "keywords": ", ".join(str(x) for x in (analysis.get("keywords") or [])),
+                "keywords": ", ".join(str(x) for x in (analysis.get("filename_keywords") or [])),
                 "proposed_name": proposed,
             }
 

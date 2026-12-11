@@ -35,6 +35,6 @@ User patterns use gitignore-like `fnmatch` matching evaluated in order (first ma
 
 ## Filename Classification (`classify_filename`)
 
-During `rename`, Gemini itself judges whether the existing filename is human-written (`is_human_filename`) and extracts only meaningful words (`useful_filename_terms`), avoiding brittle regex heuristics (see [ai-renaming-and-review.md](ai-renaming-and-review.md)).
+During `rename`, Gemini itself judges whether the existing filename is human-written (`is_human_filename`) and builds the deduplicated `filename_keywords`, avoiding brittle regex heuristics (see [ai-renaming-and-review.md](ai-renaming-and-review.md)).
 
 `classify_filename()` in `meme_namer/discovery.py` is kept minimal for offline `dedupe` tie-breaking and `status` estimates, flagging empty stems, explicit scraper/camera/app prefixes (`_RE_SCRAPER_PREFIX`), URLs (`_RE_URL_LIKE`), and pure hex/UUID/numeric stems (`_RE_HEX_OR_DIGITS`) as `"scraped"` and everything else as `"human"`.
