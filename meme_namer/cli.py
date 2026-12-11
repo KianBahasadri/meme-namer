@@ -9,6 +9,7 @@ import sys
 from pathlib import Path
 
 from . import (
+    DEFAULT_AUDIT_WORKERS,
     DEFAULT_BATCH_SIZE,
     DEFAULT_DEDUPE_WORKERS,
     DEFAULT_EFFORT,
@@ -385,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "rename":
             require_binaries("agy", "ffmpeg", "ffprobe")
+            audit_w = workers if (explicit_workers is not None or low_prio) else DEFAULT_AUDIT_WORKERS
             renamed, pending, _ = run_rename(
                 target_dir, db, args.recursive, patterns,
                 model=args.model, effort=args.effort,
@@ -392,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
                 dry_run=args.dry_run, auto_approve_all=args.auto_approve_all,
                 limit=args.limit,
                 reanalyze=args.reanalyze,
+                audit_workers=audit_w,
             )
             if not args.dry_run:
                 edited += renamed

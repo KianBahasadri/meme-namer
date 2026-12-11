@@ -39,9 +39,10 @@ Worker-bearing commands (`run`, `rename`, `transcode`, `dedupe`) accept:
 - `--ffmpeg-threads N` — stored in `meme_namer._FFMPEG_THREADS` (read via `get_ffmpeg_threads()`) and passed as `-threads N` to `ffmpeg` encodes/previews.
 
 Default worker resolution in `main()`:
-- With `--low-priority`: `nice=19`, `ionice=idle`, `ffmpeg_threads=max(1, cpu_count // 5)`, `workers=2`, `dedupe_workers=2` (any explicitly passed flag wins).
+- With `--low-priority`: `nice=19`, `ionice=idle`, `ffmpeg_threads=max(1, cpu_count // 5)`, `workers=2`, `dedupe_workers=2`, `audit_workers=2` (any explicitly passed flag wins).
 - Without `--low-priority`:
-  - `DEFAULT_WORKERS = 4` for `rename`, `transcode`, and `dedupe` AI-judging concurrency.
+  - `DEFAULT_WORKERS = 6` for `rename`, `transcode`, and `dedupe` AI-judging concurrency (tuned for Antigravity's dynamic, token-cost-weighted quota model: Google publishes no fixed RPM/concurrency cap, and all Gemini models share a rolling 5-hour + weekly bucket while Claude/GPT models share a separate bucket; `6` keeps multimodal `ffmpeg` preview bursts and memory modest while running 50% faster than `4`).
+  - `DEFAULT_AUDIT_WORKERS = 8` for lightweight text-only `--reanalyze filename` audit passes (zero `ffmpeg` or media reads; overridden if `-j` or `--low-priority` is set).
   - `DEFAULT_DEDUPE_WORKERS = min(os.cpu_count() or 4, 32)` for `dedupe` fingerprinting (both standalone `dedupe` and the dedupe stage of `run`).
 
 ## Signal Handling & Bottom Progress Bar
@@ -50,8 +51,8 @@ Default worker resolution in `main()`:
 - First signal sets the shared `STOP_EVENT` (`threading.Event`) and lets in-flight tasks finish and flush cache writes before exiting cleanly.
 - Second signal exits immediately with code `130`.
 
-`raise_for_agy_error()` / `AgyFatalError` (in `meme_namer/__init__.py`) detect unrecoverable `agy` failures (`RESOURCE_EXHAUSTED`/HTTP 429 quota limits, `UNAUTHENTICATED`/401, `PERMISSION_DENIED`/403), immediately set `STOP_EVENT`, cancel pending worker futures across `rename`/`audit`/`dedupe`, preserve completed cache state, and exit with status `2` instead of retrying remaining files.
+`raise_for_agy_error()` / `AgyFatalError` (in `meme_namer/__init__.py`) detect unrecoverable `agy` failures (`RESOURCE_EXHAUSTED`/HTTP 429 quota limits, `UNAUTHENTICATED`/401, `PERMISSION_DENIED`/403, `NOT_FOUND`/unknown model), immediately set `STOP_EVENT`, cancel pending worker futures across `rename`/`audit`/`dedupe`, preserve completed cache state, and exit with status `2` instead of retrying remaining files.
 
-`ProgressBar` (in `meme_namer/__init__.py`) renders a thread-safe, width-clamped bottom-pinned progress bar on TTYs (`label [███░░░] pct% | done · left | ETA ...`) across `rename`, `audit`, `transcode`, `probe`, `fingerprint`, and `judge` stages. Scrolling status lines (`AUTO`, `QUEUED REVIEW`, `REANALYZE`, `VIOLATION`, transcode lines, and stderr errors) print cleanly above the bar without repeating `[done/total]` prefixes; on non-TTY streams it omits ANSI cursor control codes.
+`ProgressBar` (in `meme_namer/__init__.py`) renders a thread-safe, width-clamped bottom-pinned progress bar on TTYs (`label [███░░░] pct% | done · left | ETA ...`) across `rename`, `audit`, `transcode`, `probe`, `fingerprint`, and `judge` stages. During `--reanalyze filename`, it stacks two aligned bars at the bottom (`1/2 audit` on top filling to 100%, and `2/2 rename` below transitioning from `waiting for audit...` to active progress). Scrolling status lines (`AUTO`, `QUEUED REVIEW`, `REANALYZE`, `VIOLATION`, transcode lines, and stderr errors) print cleanly above the bar(s) without repeating `[done/total]` prefixes; on non-TTY streams it omits ANSI cursor control codes.
 
 After any command that modifies files on disk (`rename`, `review`, `transcode`, `dedupe --apply`, `undo`, `run` — including partial runs halted by quota/interrupt), `_print_backup_reminder()` in `meme_namer/cli.py` prints a reminder with `~/backup.sh --no-interactive` whenever `~/backup.sh` exists.

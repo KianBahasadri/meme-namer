@@ -535,6 +535,7 @@ def run_rename(
     auto_approve_all: bool,
     limit: int | None,
     reanalyze: str | None = None,
+    audit_workers: int | None = None,
 ) -> tuple[int, int, int]:
     """Analyze uncached files with agy, auto-rename scraped files, queue human-named files.
 
@@ -588,12 +589,15 @@ def run_rename(
         if limit is not None and len(to_process) >= limit:
             break
 
+    audit_total = 0
     if reanalyze == "filename":
+        audit_total = len(to_process)
+        eff_audit_workers = max(1, audit_workers if audit_workers is not None else workers)
         n_ren = sum(1 for x in to_process if x[3] == "renamed")
         n_pend = sum(1 for x in to_process if x[3] == "pending_approval")
         print(
-            f"[rename] Auditing {len(to_process)} name(s) against rules "
-            f"({n_ren} renamed, {n_pend} pending review | filename-only, {model}/{effort})..."
+            f"[rename] [1/2 audit] Checking {audit_total} name(s) against rules "
+            f"({n_ren} renamed, {n_pend} pending review | filename-only, {model}/{effort}, {eff_audit_workers} workers)..."
         )
         if not to_process:
             return (0, already_pending, 0)
@@ -604,7 +608,11 @@ def run_rename(
         audit_fatal: AgyFatalError | None = None
         audit_lock = threading.Lock()
 
-        with ProgressBar(len(to_process), label="audit") as audit_bar:
+        with ProgressBar(
+            audit_total,
+            label="1/2 audit ",
+            companion=("below", "2/2 rename", 0, 0, "waiting for audit..."),
+        ) as audit_bar:
             def _audit_chunk(chunk: list[_RenameJob]) -> None:
                 nonlocal audit_errors, audit_fatal
                 if STOP_EVENT.is_set():
@@ -643,7 +651,7 @@ def run_rename(
                         else:
                             audit_bar.advance(1)
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=eff_audit_workers) as ex:
                 futs = [ex.submit(_audit_chunk, c) for c in audit_chunks]
                 for f in concurrent.futures.as_completed(futs):
                     f.result()
@@ -660,7 +668,7 @@ def run_rename(
         v_ren = sum(1 for x in violators if x[3] == "renamed")
         v_pend = sum(1 for x in violators if x[3] == "pending_approval")
         print(
-            f"[rename] Filename audit complete: {len(violators)}/{len(to_process)} violated rules "
+            f"[rename] [1/2 audit] Complete: {len(violators)}/{audit_total} violated rules "
             f"({v_ren} renamed, {v_pend} pending review | {audit_errors} audit errors)."
         )
         if not violators:
@@ -670,11 +678,15 @@ def run_rename(
             return (0, already_pending, audit_errors)
         to_process = violators
 
-    mode_tag = f" [reanalyze:{reanalyze}]" if reanalyze else ""
-    print(
-        f"[rename]{mode_tag} {len(files)} eligible | {already_done} already processed | "
-        f"{already_pending} pending approval | {len(to_process)} to analyze with {model} ({effort})"
-    )
+    if reanalyze == "filename":
+        print(f"[rename] [2/2 rename] Re-analyzing {len(to_process)} flagged file(s) with {model} ({effort})...")
+    elif reanalyze == "full":
+        print(f"[rename] [reanalyze:full] Re-analyzing {len(to_process)} file(s) with {model} ({effort})...")
+    else:
+        print(
+            f"[rename] {len(files)} eligible | {already_done} already processed | "
+            f"{already_pending} pending approval | {len(to_process)} to analyze with {model} ({effort})"
+        )
     if not to_process:
         return (0, already_pending, 0)
 
@@ -685,7 +697,13 @@ def run_rename(
     fatal_error: AgyFatalError | None = None
     lock = threading.Lock()
 
-    with ProgressBar(len(to_process), label="rename") as bar:
+    bar_label = "2/2 rename" if reanalyze == "filename" else "rename"
+    bar_companion = (
+        ("above", "1/2 audit ", audit_total, audit_total, f"{len(to_process):,} flagged")
+        if reanalyze == "filename"
+        else None
+    )
+    with ProgressBar(len(to_process), label=bar_label, companion=bar_companion) as bar:
         def _handle_result(
             p: Path,
             sha: str,
